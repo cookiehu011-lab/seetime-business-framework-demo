@@ -626,13 +626,23 @@
     }).join('');
     const waiting = center().plans.filter(plan => plan.projectId === taskState.projectId && plan.status === '待基础信息治理');
     const rows = Object.entries(STAGES).map(([stage, config]) => {
-      const steps = items.filter(item => item.stage === stage && item.statusCode !== 'skipped');
-      const total = steps.length + waiting.filter(plan => plan.stage === stage).length;
-      const done = steps.filter(step => step.statusCode === 'complete').length;
-      return `<div class="gt-board-stage"><span>${config.label}</span><progress value="${done}" max="${total || 1}" aria-label="${config.label}已完成步骤"></progress><b>${done} / ${total} 步</b></div>`;
+      const applicable = new Set();
+      const unfinished = new Set();
+      for (const item of items) {
+        if (item.stage !== stage || item.statusCode === 'skipped') continue;
+        applicable.add(item.cameraId);
+        if (item.statusCode !== 'complete') unfinished.add(item.cameraId);
+      }
+      for (const plan of waiting) {
+        if (plan.stage !== stage) continue;
+        applicable.add(plan.cameraId);
+        unfinished.add(plan.cameraId);
+      }
+      const total = applicable.size, done = total - unfinished.size;
+      return `<div class="gt-board-stage"><span>${config.label}</span><progress value="${done}" max="${total || 1}" aria-label="${config.label}" aria-valuetext="${total} 台适用相机，已完成 ${done} 台"></progress><b>${done} / ${total} 台</b></div>`;
     }).join('');
     return `<section class="box gt-project-board"><div class="box-title"><h2>项目任务概况</h2><span class="muted">覆盖 ${cameras.size} 台相机</span></div><div class="gt-board-metrics">${metrics}</div></section>
-      <div class="gt-board-columns"><section class="box"><div class="box-title"><h2>治理阶段进度</h2><span class="muted">已完成 / 适用步骤</span></div><div class="gt-board-body">${rows}</div></section>
+      <div class="gt-board-columns"><section class="box"><div class="box-title"><h2>各治理环节的相机完成情况</h2><span class="muted">已完成相机 / 适用相机</span></div><div class="gt-board-body">${rows}</div></section>
       <section class="box"><div class="box-title"><h2>人员与抽查</h2></div><div class="gt-board-body"><div class="gt-board-link"><span>已承接任务的治理人</span><b>${owners.size} 人</b><button class="button small ghost" data-task-action="tab" data-id="people">查看人员进度</button></div><div class="gt-board-link"><span>有待抽查成果的任务</span><b>${eligible.size} 项</b><button class="button small ghost" data-task-action="tab" data-id="quality">进入抽查</button></div></div></section></div>`;
   }
   function managerContent(items) {
