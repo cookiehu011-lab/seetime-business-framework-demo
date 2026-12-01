@@ -17,7 +17,7 @@
   MODULES.cameraTasks = { name: '治理相机任务', icon: 'govern', group: 'platform' };
   if (!PLATFORM_ROUTES.includes('cameraTasks')) PLATFORM_ROUTES.splice(2, 0, 'cameraTasks');
   const taskRole = (name, person, desc, allowed = TASK_ROUTES) => ({ name, person, desc, allowed: [...allowed], cities: ['hz'], home: 'cameraTasks' });
-  ROLES.govProjectManager = taskRole('治理管理员', '王主任', '创建批次 · 分派任务 · 质量抽查', ['workspace', 'projects', 'projectOverview', 'projectConfig', 'cameraTasks']);
+  ROLES.govProjectManager = taskRole('治理管理员', '王主任', '创建任务 · 分配治理人 · 质量抽查', ['workspace', 'projects', 'projectOverview', 'projectConfig', 'cameraTasks']);
   ROLES.govOutsourceWorkerA = taskRole('治理执行人', '李同学', '执行相机任务 · 处理整改');
   ROLES.govOutsourceWorkerB = taskRole('治理执行人', '陈同学', '执行相机任务 · 处理整改');
   ROLES.admin.allowed = [...new Set([...ROLES.admin.allowed, 'cameraTasks'])];
@@ -29,6 +29,47 @@
     return store.cameraTaskCenter;
   };
   const copy = value => JSON.parse(JSON.stringify(value));
+  // Earlier assignments shared a batch across owners. Keep camera, receipt and audit IDs
+  // while giving each owner an independently submittable task.
+  function migrateSharedBatches() {
+    const data = center();
+    if (data.version >= 2) return;
+    data.batches = data.batches.flatMap(batch => {
+      const items = data.items.filter(item => item.batchId === batch.id);
+      const plans = data.plans.filter(plan => plan.batchId === batch.id);
+      const ownerByCamera = new Map(items.map(item => [item.cameraId, item.assigneeId]));
+      const owners = [...new Set(ownerByCamera.values())];
+      if (!owners.length) owners.push('team');
+      return owners.map((owner, index) => {
+        const assignee = PEOPLE.find(person => person.id === owner)?.name || '待指定治理人';
+        const id = index ? batch.id + '-owner-' + owner : batch.id;
+        const name = owners.length > 1 ? batch.name + ' · ' + assignee : batch.name;
+        const belongs = cameraId => (ownerByCamera.get(cameraId) || owners[0]) === owner;
+        const assigned = items.filter(item => belongs(item.cameraId));
+        for (const item of assigned) {
+          Object.assign(item, { batchId: id, batchName: name, packageId: id, assigneeId: owner, assignee });
+          if (item.statusCode === 'complete' && item.currentSubmission && item.lastAuditedVersion === item.currentSubmission.version) {
+            item.sealedVersion = item.currentSubmission.version;
+          }
+          for (const audit of item.audits || []) audit.batchId = id;
+        }
+        for (const records of [plans, data.audits, data.logs]) {
+          for (const record of records) {
+            if (record.batchId === batch.id && record.cameraId && belongs(record.cameraId)) record.batchId = id;
+          }
+        }
+        const pending = plans.filter(plan => belongs(plan.cameraId) && plan.status === '待基础信息治理').length;
+        const task = { ...batch, id, name, assigneeId: owner, assignee, assignees: [assignee],
+          cameraIds: (batch.cameraIds || []).filter(belongs), taskCount: assigned.length, deferred: pending,
+          excluded: (batch.excluded || []).filter(entry => belongs(entry.cameraId)) };
+        if (!pending && assigned.length && assigned.every(item => item.sealedVersion)) {
+          task.submittedAt = assigned.find(item => item.lastSubmittedAt)?.lastSubmittedAt || batch.createdAt;
+        }
+        return task;
+      });
+    });
+    data.version = 2;
+  }
   const taskState = { tab: 'overview', batchId: '', filter: 'all', stage: 'all', search: '', selectedId: '', projectId: 'all', wizard: null, pendingSave: null };
   const taskRoleKind = () => ['govOutsourceWorkerA', 'govOutsourceWorkerB'].includes(store.session.role) ? 'worker' : ['admin', 'govProjectManager'].includes(store.session.role) ? 'manager' : '';
   const personIdForRole = () => store.session.role === 'govOutsourceWorkerA' ? 'worker-lee'
@@ -40,7 +81,18 @@
       : stage === 'poi' ? cam.aiPoiMountStatus || cam.aiMountStatus : cam.aiEventConfigStatus || cam.aiEventStatus;
     return ['已完成', 'AI 已完成', '已治理', 'done', 'completed'].includes(String(value || ''));
   };
-  const stageHasOpenTask = (projectId, cameraId, stage) => center().items.some(item => item.projectId === projectId && item.cameraId === cameraId && item.stage === stage && activeTask(item));
+  function occupiedStages(projectId, exceptTaskId = '') {
+    const data = center();
+    const activeIds = new Set(data.batches.filter(task => task.projectId === projectId && task.id !== exceptTaskId && !task.submittedAt).map(task => task.id));
+    const occupied = new Set();
+    for (const item of data.items) {
+      if (activeIds.has(item.batchId) && item.statusCode !== 'skipped' && !item.sealedVersion) occupied.add(item.cameraId + '/' + item.stage);
+    }
+    for (const plan of data.plans) {
+      if (activeIds.has(plan.batchId) && plan.status === '待基础信息治理') occupied.add(plan.cameraId + '/' + plan.stage);
+    }
+    return occupied;
+  }
   const taskProject = id => visibleProjects().find(project => project.id === id) || null;
   const taskProjects = () => visibleProjects();
   const taskCameras = projectId => camerasForProject(taskProject(projectId));
@@ -56,12 +108,13 @@
   const isPersonalValuable = cam => ['personal', 'both'].includes(cam.businessValue);
   const isGovernanceValuable = cam => ['governance', 'both'].includes(cam.businessValue);
 
-  function eligibility(cam, stage, plannedStages = []) {
+  function eligibility(cam, stage, plannedStages = [], exceptTaskId = '', occupied = null) {
     if (!cam) return { ok: false, future: false, reason: '相机不在当前项目' };
-    if (stageHasOpenTask(cam.projectId, cam.id, stage)) return { ok: false, future: false, reason: '已有进行中的同类任务' };
+    occupied ||= occupiedStages(cam.projectId, exceptTaskId);
+    if (occupied.has(cam.id + '/' + stage)) return { ok: false, future: false, reason: '已有进行中的同类任务' };
     if (aiDone(cam, stage)) return { ok: false, future: false, reason: 'AI 已完成此阶段' };
     if (stage === 'base') return { ok: true, future: false, reason: '' };
-    const awaitsBase = plannedStages.includes('base') && !aiDone(cam, 'base') && !stageHasOpenTask(cam.projectId, cam.id, 'base');
+    const awaitsBase = plannedStages.includes('base') && !aiDone(cam, 'base') && !occupied.has(cam.id + '/base');
     if (stage === 'poi') {
       if (!cam.personalSubscribed) return { ok: false, future: false, reason: '当前项目未开通个人版应用范围' };
       if (awaitsBase) return { ok: true, future: true, reason: '等待基础信息和价值结论' };
@@ -69,12 +122,12 @@
       if (!isPersonalValuable(cam)) return { ok: false, future: false, reason: cam.businessValue === 'none' ? '相机已标记无价值' : '价值结论不适用于个人版' };
       return { ok: true, future: false, reason: '' };
     }
+    if (!awaitsBase && hasBusinessValue(cam) && !isGovernanceValuable(cam)) return { ok: false, future: false, reason: '治理版无价值，无需事件配置' };
     if (!cam.governanceSubscribed) return { ok: false, future: false, reason: '当前项目未开通治理版应用范围' };
     if (awaitsBase) {
       return hasEventConfig(cam.id, cam.projectId) ? { ok: true, future: true, reason: '等待基础信息和价值结论' } : { ok: false, future: false, reason: '当前相机没有可用的事件配置、区域和规则' };
     }
     if (!hasBusinessValue(cam)) return { ok: false, future: false, reason: '基础信息与价值结论尚未完成' };
-    if (!isGovernanceValuable(cam)) return { ok: false, future: false, reason: cam.businessValue === 'none' ? '相机已标记无价值' : '价值结论不适用于治理版' };
     if (!hasEventConfig(cam.id, cam.projectId)) return { ok: false, future: false, reason: '当前相机没有可用的事件配置、区域和规则' };
     return { ok: true, future: false, reason: '' };
   }
@@ -88,39 +141,48 @@
   function batchFor(item) { return center().batches.find(batch => batch.id === item.batchId); }
   function taskStageStatus(item) { return labels[item.statusCode] || item.status; }
   function taskStatus(item, code) { item.statusCode = code; item.status = labels[code]; }
-  function allocationPlan(wizard, entries, projectId) {
-    const people = wizard.people.map(id => PEOPLE.find(person => person.id === id)).filter(Boolean);
-    const loads = people.map(person => {
-      const openItems = center().items.filter(item => item.projectId === projectId && item.assigneeId === person.id && activeTask(item));
-      const cameras = new Set(openItems.map(item => JSON.stringify([item.batchId, item.cameraId])));
-      return { ...person, count: wizard.distribution === 'balance' ? cameras.size : 0 };
-    });
-    const assignments = new Map();
-    for (const { cam } of entries) {
-      if (assignments.has(cam.id)) continue;
-      let assigned = { assigneeId: '', assignee: '未选择执行人' };
-      if (wizard.mode === 'team') assigned = { assigneeId: 'team', assignee: '待分派' };
-      else if (loads.length) {
-        const person = loads.reduce((a, b) => a.count <= b.count ? a : b);
-        person.count++;
-        assigned = { assigneeId: person.id, assignee: person.name };
-      }
-      assignments.set(cam.id, assigned);
-    }
-    return assignments;
+  const exampleCameraIssues = {
+    'HZ-C01': ['转动待核验'],
+    'HZ-C02': ['串流待核验'],
+    'HZ-C03': ['转动待核验', '串流待核验']
+  };
+  function cameraIssues(cam) {
+    return Array.isArray(cam.issues) ? cam.issues : exampleCameraIssues[cam.id] || [];
   }
-  function packageFor(batch, entries) {
-    const packages = new Map(), counts = new Map();
-    const size = Math.min(500, Math.max(1, Math.floor(Number(batch.packageSize)) || 20));
-    for (const { cam } of entries) {
-      if (packages.has(cam.id)) continue;
-      const group = batch.groupBy === 'district' ? cam.district : '未分组';
-      const count = counts.get(group) || 0;
-      const number = Math.floor(count / size) + 1;
-      packages.set(cam.id, { id: `${batch.id || 'preview'}-${group}-${number}`, label: `${group} · 第 ${number} 包` });
-      counts.set(group, count + 1);
+  function isReviewCamera(cam) {
+    return cameraIssues(cam).some(issue => ['转动待核验', '串流待核验'].includes(issue));
+  }
+  function currentWorkloads() {
+    const cameras = new Map(PEOPLE.map(person => [person.id, new Set()]));
+    const data = center();
+    const pendingTasks = new Set(data.batches.filter(task => !task.submittedAt).map(task => task.id));
+    for (const item of data.items) {
+      if (pendingTasks.has(item.batchId) && !item.sealedVersion && item.statusCode !== 'skipped') {
+        cameras.get(item.assigneeId)?.add(JSON.stringify([item.batchId, item.cameraId]));
+      }
     }
-    return packages;
+    return new Map([...cameras].map(([id, ids]) => [id, ids.size]));
+  }
+  function allocationPlan(wizard, summary) {
+    const pending = currentWorkloads();
+    const loads = PEOPLE.filter(person => wizard.people.includes(person.id)).map(person => ({
+      ...person, pending: pending.get(person.id), added: 0, review: 0, cameraIds: []
+    }));
+    const eligible = new Set([...summary.immediate, ...summary.future].map(entry => entry.cam.id));
+    const cameras = summary.cameras.filter(cam => eligible.has(cam.id));
+    const sorted = cameras.sort((a, b) => Number(isReviewCamera(b)) - Number(isReviewCamera(a)));
+    for (const cam of sorted) {
+      if (!loads.length) break;
+      const score = person => person.added + (wizard.distribution === 'balance' || isReviewCamera(cam) ? person.pending : 0);
+      const owner = loads.reduce((best, candidate) => {
+        const difference = score(candidate) - score(best);
+        return difference < 0 || difference === 0 && candidate.review < best.review ? candidate : best;
+      });
+      owner.added++;
+      if (isReviewCamera(cam)) owner.review++;
+      owner.cameraIds.push(cam.id);
+    }
+    return loads;
   }
   function taskItem(batch, cam, stage, assignee, packageInfo, inheritedFrom = '') {
     const id = `gt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -129,74 +191,120 @@
     return item;
   }
   function createBatch(wizard) {
-    if (taskRoleKind() !== 'manager') throw new Error('仅管理员可以创建批次。');
+    if (taskRoleKind() !== 'manager') throw new Error('仅治理管理员可以创建任务。');
     const project = taskProject(wizard.projectId);
-    if (!project) throw new Error('请先选择所属项目。');
-    if (!wizard.cameraIds.length || !wizard.stages.length) throw new Error('请先选择相机和至少一个任务阶段。');
-    if (wizard.mode !== 'team' && !wizard.people.length) throw new Error('请至少选择一位治理执行人。');
-    const evaluated = [];
-    for (const cameraId of wizard.cameraIds) {
-      const cam = taskCameras(project.id).find(item => item.id === cameraId);
-      for (const stage of wizard.stages) evaluated.push({ cam, stage, ...eligibility(cam, stage, wizard.stages) });
-    }
-    const invalid = evaluated.filter(entry => !entry.ok);
-    if (invalid.length && !wizard.acknowledged) throw new Error('请先确认已查看不适用相机及排除原因。');
-    const immediate = evaluated.filter(entry => entry.ok && !entry.future);
-    const future = evaluated.filter(entry => entry.ok && entry.future);
-    const assignments = allocationPlan(wizard, immediate, project.id);
-    if (!immediate.length && !future.length) throw new Error('当前没有可创建的任务，请调整相机或阶段。');
+    if (!project || !wizard.cameraIds.length || !wizard.stages.length) throw new Error('请选择项目、相机与治理阶段。');
+    const summary = wizardSummary(wizard);
+    const allocations = allocationPlan(wizard, summary).filter(person => person.added);
+    if (!wizard.people.length) throw new Error('请选择至少一位治理人员。');
+    if (!allocations.length) throw new Error('所选范围没有可分配的步骤，请调整范围或阶段。');
+    if (summary.invalid.length && !wizard.acknowledged) throw new Error('请先核对排除原因。');
     const before = copy(center());
-    const batch = { id: `gb-${Date.now().toString(36)}`, projectId: project.id, projectName: project.name, name: String(wizard.name || '').trim() || `${project.name}治理批次 ${center().batches.length + 1}`, stages: [...wizard.stages], cameraIds: [...wizard.cameraIds], createdBy: role().person, createdAt: timeNow(), groupBy: wizard.groupBy, packageSize: Math.min(500, Math.max(1, Number(wizard.packageSize) || 20)), mode: wizard.mode, distribution: wizard.distribution, assignees: wizard.mode === 'team' ? ['待分派'] : wizard.people.map(id => PEOPLE.find(person => person.id === id)?.name).filter(Boolean), excluded: invalid.map(entry => ({ cameraId: entry.cam?.id || '', cameraName: entry.cam?.name || '', stage: entry.stage, stageName: STAGES[entry.stage].label, reason: entry.reason })), deferred: future.length, taskCount: immediate.length, status: '执行中' };
-    center().batches.unshift(batch);
-    const packages = packageFor(batch, immediate);
-    for (const entry of immediate) {
-      const assigned = assignments.get(entry.cam.id);
-      const item = taskItem(batch, entry.cam, entry.stage, assigned, packages.get(entry.cam.id));
-      log(item, wizard.mode === 'team' ? '稍后由管理员分派' : '任务已分配', item.assignee);
+    const name = String(wizard.name || '').trim() || project.name + '治理任务 ' + (center().batches.length + 1);
+    const taskIds = [];
+    for (const person of allocations) {
+      const ids = new Set(person.cameraIds);
+      const excluded = summary.invalid.filter(entry => ids.has(entry.cam.id));
+      const future = summary.future.filter(entry => ids.has(entry.cam.id));
+      const immediate = summary.immediate.filter(entry => ids.has(entry.cam.id));
+      const batch = {
+        id: 'gtask-' + Date.now().toString(36) + '-' + person.id + '-' + Math.random().toString(36).slice(2, 8), projectId: project.id, projectName: project.name,
+        name: allocations.length > 1 ? name + ' · ' + String(taskIds.length + 1).padStart(2, '0') : name,
+        stages: [...wizard.stages], cameraIds: person.cameraIds, assigneeId: person.id, assignee: person.name,
+        assignees: [person.name], createdAt: timeNow(), createdBy: role().person, distribution: wizard.distribution,
+        excluded: excluded.map(({ cam, stage, reason }) => ({ cameraId: cam.id, cameraName: cam.name, stage, stageName: STAGES[stage].label, reason })),
+        deferred: future.length, taskCount: immediate.length, status: '执行中'
+      };
+      center().batches.unshift(batch);
+      taskIds.push(batch.id);
+      for (const {cam, stage} of immediate) {
+        const item = taskItem(batch, cam, stage, { assigneeId: person.id, assignee: person.name }, { id: batch.id, label: batch.name });
+        log(item, '任务已分配', person.name);
+      }
+      for (const {cam, stage, reason, ok} of [...future, ...excluded]) {
+        center().plans.push({ id: 'plan-' + batch.id + '-' + cam.id + '-' + stage,
+          batchId: batch.id, projectId: project.id, cameraId: cam.id, cameraName: cam.name, stage,
+          stageName: STAGES[stage].label, assigneeId: person.id, assignee: person.name,
+          status: ok ? '待基础信息治理' : '不适用', reason });
+      }
+      log({ projectId: project.id, batchId: batch.id, id: batch.id, cameraId: '', stage: '' }, '任务已创建', person.name + ' · ' + ids.size + ' 台相机');
     }
-    for (const entry of future) center().plans.push({ id: `plan-${batch.id}-${entry.cam.id}-${entry.stage}`, batchId: batch.id, projectId: batch.projectId, cameraId: entry.cam.id, cameraName: entry.cam.name, stage: entry.stage, stageName: STAGES[entry.stage].label, status: '待基础信息治理', reason: entry.reason });
-    for (const entry of invalid) center().plans.push({ id: `plan-${batch.id}-${entry.cam?.id}-${entry.stage}`, batchId: batch.id, projectId: batch.projectId, cameraId: entry.cam?.id || '', cameraName: entry.cam?.name || '', stage: entry.stage, stageName: STAGES[entry.stage].label, status: '不适用', reason: entry.reason });
-    log({ ...batch, id: batch.id, cameraId: '', stage: '' }, '批次已创建', `${batch.cameraIds.length} 台相机 · ${batch.stages.map(stage => STAGES[stage].label).join('、')}`);
-    if (!persist()) { store.cameraTaskCenter = before; throw new Error('批次未保存，本机存储不可用。'); }
+    if (!persist()) { store.cameraTaskCenter = before; throw new Error('任务未保存，请重试。'); }
     taskState.wizard = null;
-    taskState.tab = taskRoleKind() === 'manager' ? 'batches' : taskState.tab;
+    taskState.tab = 'batches';
+    taskState.batchId = taskIds.length === 1 ? taskIds[0] : '';
     render();
-    notify(`治理批次已创建 · ${batch.taskCount} 个立即执行任务${batch.deferred ? ` · ${batch.deferred} 个待前置核验` : ''}`);
+    notify('已创建 ' + taskIds.length + ' 个任务并分配给治理人员');
   }
-
   function plansFor(batchId) { return center().plans.filter(plan => plan.batchId === batchId); }
+  function taskEditable(item) {
+    if (!item || taskRoleKind() !== 'worker' || item.assigneeId !== personIdForRole()) return false;
+    const batch = batchFor(item);
+    return !!batch && !batch.submittedAt && !item.sealedVersion && taskScopeIds().has(item.projectId)
+      && ['pending', 'active', 'complete', 'rework', 'reworking'].includes(item.statusCode);
+  }
+  function taskReady(batch) {
+    if (!batch || batch.submittedAt || plansFor(batch.id).some(plan => plan.status === '待基础信息治理')) return false;
+    const applicable = center().items.filter(item => item.batchId === batch.id && item.statusCode !== 'skipped');
+    return applicable.length > 0 && applicable.every(item => item.statusCode === 'complete' && item.currentSubmission);
+  }
   function batchStatus(batch) {
+    if (batch.submittedAt) return '已提交';
+    if (taskReady(batch)) return '待提交';
     const items = center().items.filter(item => item.batchId === batch.id);
-    const plans = plansFor(batch.id);
-    if (items.some(item => ['blocked', 'rework', 'reworking'].includes(item.statusCode))) return '问题待处理';
-    if (items.some(item => item.statusCode !== 'complete')) return '执行中';
-    if (plans.some(plan => plan.status === '待基础信息治理')) return '等待前置核验';
-    if (items.length && items.every(item => item.statusCode === 'complete')) return '已完成';
-    return '执行中';
+    if (items.some(item => ['rework', 'reworking'].includes(item.statusCode))) return '待整改';
+    if (items.some(item => item.statusCode === 'blocked')) return '受阻';
+    if (items.some(item => item.statusCode === 'team')) return '待分派';
+    return '治理中';
+  }
+  function submitOwnedTask(id) {
+    const batch = scopedBatches().find(entry => entry.id === id);
+    const items = center().items.filter(item => item.batchId === id);
+    if (taskRoleKind() !== 'worker' || !batch || !items.length || items.some(item => item.assigneeId !== personIdForRole())) throw new Error('仅当前任务的治理人可以提交。');
+    if (!taskReady(batch)) throw new Error(batch.submittedAt ? '该任务已经提交。' : '请先完成所有相机的可操作步骤。');
+    const before = copy(center());
+    batch.submittedAt = timeNow();
+    batch.submittedBy = role().person;
+    batch.submissionVersion = (batch.submissionVersion || 0) + 1;
+    for (const item of items) {
+      if (item.statusCode === 'complete') item.sealedVersion = item.currentSubmission.version;
+    }
+    log(items[0], '提交治理任务', `第 ${batch.submissionVersion} 次提交 · ${new Set(items.map(item => item.cameraId)).size} 台相机`);
+    if (!persist()) { store.cameraTaskCenter = before; throw new Error('提交未保存，请重试。'); }
+    closeOverlay(); render(); notify('任务已提交，治理成果已锁定');
   }
   function createDownstreamFromBase(item, cam) {
     const batch = batchFor(item);
-    if (!batch || !batch.stages.includes('poi') && !batch.stages.includes('event')) return;
     for (const stage of ['poi', 'event']) {
-      if (!batch.stages.includes(stage)) continue;
-      const plan = center().plans.find(entry => entry.batchId === batch.id && entry.cameraId === item.cameraId && entry.stage === stage);
-      const existing = center().items.find(entry => entry.batchId === batch.id && entry.cameraId === item.cameraId && entry.stage === stage);
-      if (existing) { if (plan?.status === '待基础信息治理') { plan.status = '已生成任务'; plan.reason = ''; } continue; }
-      if (plan?.status === '不适用') continue;
-      const check = eligibility(cam, stage, []);
-      if (!check.ok) {
-        if (plan) { plan.status = '不适用'; plan.reason = check.reason; }
-        else center().plans.push({ id: `plan-${batch.id}-${cam.id}-${stage}`, batchId: batch.id, projectId: batch.projectId, cameraId: cam.id, cameraName: cam.name, stage, stageName: STAGES[stage].label, status: '不适用', reason: check.reason });
-        log(item, '下游阶段不适用', `${STAGES[stage].label} · ${check.reason}`);
+      if (!batch?.stages.includes(stage)) continue;
+      const matches = entry => entry.batchId === batch.id && entry.cameraId === item.cameraId && entry.stage === stage;
+      let plan = center().plans.find(matches);
+      const existing = center().items.find(matches);
+      if (existing?.sealedVersion) continue;
+      const check = eligibility(cam, stage, [], batch.id);
+      const noValue = stage === 'event' ? !isGovernanceValuable(cam) : !isPersonalValuable(cam);
+      const reason = noValue ? (stage === 'event' ? '治理版无价值，无需事件配置' : '个人版无价值，无需 POI 挂载') : check.reason;
+      if (!check.ok || noValue) {
+        if (existing) { taskStatus(existing, 'skipped'); existing.skipReason = reason; existing.issue = null; }
+        if (!plan) {
+          plan = { id: `plan-${batch.id}-${cam.id}-${stage}`, batchId: batch.id, projectId: item.projectId, cameraId: cam.id, cameraName: cam.name, stage, stageName: STAGES[stage].label };
+          center().plans.push(plan);
+        }
+        plan.status = '不适用'; plan.reason = reason;
         continue;
       }
-      const assigned = item.assigneeId === 'team' ? { assigneeId: 'team', assignee: '待分派' } : { assigneeId: item.assigneeId, assignee: item.assignee };
-      const next = taskItem(batch, cam, stage, assigned, { id: item.packageId, label: item.packageLabel }, item.id);
+      if (existing?.statusCode === 'skipped') {
+        taskStatus(existing, 'pending');
+        delete existing.skipReason;
+        existing.currentSubmission = null;
+      } else if (!existing) {
+        const assigned = { assigneeId: item.assigneeId, assignee: item.assignee };
+        const next = taskItem(batch, cam, stage, assigned, { id: item.packageId, label: item.packageLabel }, item.id);
+        log(next, '基础信息完成，生成后续步骤', item.assignee);
+      }
       if (plan) { plan.status = '已生成任务'; plan.reason = ''; }
-      batch.taskCount++;
-      log(next, '基础信息完成，生成下游任务', `沿用基础信息执行人：${next.assignee}`);
     }
-    batch.deferred = Math.max(0, center().plans.filter(plan => plan.batchId === batch.id && plan.status === '待基础信息治理').length);
+    batch.deferred = plansFor(batch.id).filter(plan => plan.status === '待基础信息治理').length;
   }
 
   function businessSnapshot(item) {
@@ -215,7 +323,7 @@
 
   function submitTaskReceipt(pending) {
     const item = center().items.find(entry => entry.id === pending.itemId);
-    if (!item || item.cameraId !== pending.cameraId || item.projectId !== currentProject()?.id || item.stage !== pending.stage || !['处理中', '整改中', '待整改'].includes(item.status)) return false;
+    if (!item || item.cameraId !== pending.cameraId || item.projectId !== currentProject()?.id || item.stage !== pending.stage || !taskEditable(item)) return false;
     const snapshot = businessSnapshot(item);
     const version = (item.submissions.at(-1)?.version || 0) + 1;
     const receipt = { version, operator: role().person, role: role().name, time: timeNow(), stage: item.stage, cameraId: item.cameraId, recordVersion: snapshot.version || version, snapshot };
@@ -246,7 +354,7 @@
         if (state.cameraTaskContext?.itemId !== item.id || state.route === 'cameraTasks') return;
         const steps = cameraSteps(item.batchId, item.cameraId);
         const finished = steps.find(step => step.stage === item.stage);
-        const next = steps.find(step => step.canOpen);
+        const next = steps.find(step => step.canOpen && step.state !== 'done');
         if (next) {
           enterTask(next.item);
           if (state.cameraTaskContext?.itemId === next.item.id) {
@@ -258,7 +366,7 @@
         state.detail = null;
         navigate('cameraTasks');
         const remaining = steps.filter(step => step.state !== 'done');
-        if (!remaining.length) notify('该相机任务全部完成');
+        if (!remaining.length) notify('该相机可操作步骤已完成，提交任务前仍可编辑');
         else if (remaining.every(step => step.state === 'skipped')) {
           const reasons = [...new Set(remaining.map(step => step.reason))].join('；');
           notify(`第 ${finished.index} 步已完成，后续步骤不适用：${reasons}`);
@@ -305,19 +413,19 @@
   };
 
   function taskMetrics(items) {
-    const kind = taskRoleKind();
-    const count = (...codes) => items.filter(item => codes.includes(item.statusCode)).length;
-    const issueCount = count('blocked', 'rework', 'reworking');
-    let stats = [['任务步骤', items.length], ['处理中', count('active', 'reworking')], ['已完成', count('complete'), 'good'], ['问题 / 整改', issueCount, 'warn']];
-    if (kind === 'worker') stats = [['待处理步骤', count('pending')], ['处理中', count('active', 'reworking')], ['已完成', count('complete'), 'good'], ['待整改', count('rework'), 'warn']];
+    const owned = new Set(items.map(item => item.batchId));
+    const tasks = scopedBatches().filter(batch => taskRoleKind() !== 'worker' || owned.has(batch.id));
+    const stats = [['治理任务', tasks.length], ['治理中', tasks.filter(batch => !['已提交', '待提交'].includes(batchStatus(batch))).length],
+      ['待提交', tasks.filter(batch => batchStatus(batch) === '待提交').length, 'warn'],
+      ['已提交', tasks.filter(batch => batchStatus(batch) === '已提交').length, 'good']];
     return `<dl class="gt-summary">${stats.map(([label, value, tone]) => `<div><dt>${label}</dt><dd class="${value && tone ? 'gt-number-' + tone : ''}">${value}</dd></div>`).join('')}</dl>`;
   }
   function needsAudit(item) {
-    return item.statusCode === 'complete' && item.currentSubmission && (item.lastAuditedVersion || 0) < item.currentSubmission.version;
+    return item?.statusCode === 'complete' && item.sealedVersion && item.sealedVersion === item.currentSubmission?.version && (item.lastAuditedVersion || 0) < item.currentSubmission.version;
   }
   function stageProgress(items) {
     return `<div class="gt-stage-grid">${Object.entries(STAGES).map(([stage, info]) => {
-      const list = items.filter(item => item.stage === stage), done = list.filter(item => item.statusCode === 'complete').length;
+      const list = items.filter(item => item.stage === stage && item.statusCode !== 'skipped'), done = list.filter(item => item.statusCode === 'complete').length;
       return `<article class="box gt-stage-card"><div class="gt-stage-title"><strong>${info.label}</strong><span>${done} / ${list.length}</span></div><div class="gt-progress"><i style="width:${list.length ? done / list.length * 100 : 0}%"></i></div><small>${list.filter(item => ['active', 'reworking'].includes(item.statusCode)).length} 处理中 · ${list.filter(item => ['blocked', 'rework', 'reworking'].includes(item.statusCode)).length} 问题或整改</small></article>`;
     }).join('')}</div>`;
   }
@@ -326,19 +434,19 @@
     const batch = center().batches.find(entry => entry.id === batchId);
     const matches = entry => entry.batchId === batchId && entry.cameraId === cameraId;
     const items = center().items.filter(matches), plans = center().plans.filter(matches);
-    const states = { pending: 'todo', team: 'todo', active: 'doing', complete: 'done', rework: 'rework', reworking: 'rework', blocked: 'blocked' };
+    const states = { pending: 'todo', team: 'todo', active: 'doing', complete: 'done', rework: 'rework', reworking: 'rework', blocked: 'blocked', skipped: 'skipped' };
     return Object.keys(STAGES).filter(stage => batch?.stages.includes(stage)).map((stage, offset) => {
       const item = items.find(entry => entry.stage === stage);
       const plan = plans.find(entry => entry.stage === stage);
       const state = item ? states[item.statusCode] : plan?.status === '不适用' ? 'skipped' : 'waiting';
-      const canOpen = taskRoleKind() === 'worker' && item?.assigneeId === personIdForRole() && ['todo', 'doing', 'rework'].includes(state);
-      return { stage, index: offset + 1, label: STAGES[stage].label, item, state, canOpen, reason: plan?.reason || '' };
+      const canOpen = !!item && taskEditable(item);
+      return { stage, index: offset + 1, label: STAGES[stage].label, item, state, canOpen, reason: item?.skipReason || plan?.reason || '' };
     });
   }
   function stepStrip(steps, current) {
     const buttons = steps.map(step => {
       const active = step.stage === current;
-      const caption = active ? '当前' : step.item?.status || (step.state === 'skipped' ? '不适用' : '待前置');
+      const caption = step.state === 'skipped' ? '不适用' : step.item?.status || '待前置';
       const title = step.state === 'waiting' ? '完成基础信息治理后生成' : step.reason || caption;
       const action = step.canOpen && !active ? `data-task-action="open" data-id="${esc(step.item.id)}"` : 'aria-disabled="true"';
       const marker = step.state === 'done' ? '✓' : step.index;
@@ -355,89 +463,86 @@
     return [...cameras.values()].filter(({ item, steps }) => {
       const query = taskState.search.toLowerCase();
       return [item.cameraName, item.cameraId, item.batchName].some(value => String(value).toLowerCase().includes(query))
-        && (taskState.tab !== 'rework' || steps.some(step => step.canOpen && step.state === 'rework'))
+
         && steps.some(step => (taskState.stage === 'all' || step.stage === taskState.stage)
           && (taskState.filter === 'all' || taskState.filter === (step.item?.statusCode || step.state)));
     });
   }
   function cameraCard({item, steps}) {
     const available = steps.filter(step => step.canOpen);
-    const next = available.find(step => step.state === 'rework') || available.find(step => step.stage === taskState.stage) || available[0];
-    const verb = next?.state === 'rework' ? '整改' : next?.state === 'doing' ? '继续' : '开始';
-    const action = next ? `<button class="button small primary" data-task-action="open" data-id="${esc(next.item.id)}" aria-label="${verb}第 ${next.index} 步：${next.label}">${verb}处理</button>` : '';
+    const next = available.find(step => step.state === 'rework') || available.find(step => step.state !== 'done' && step.stage === taskState.stage) || available.find(step => step.state !== 'done') || available[0];
+    const verb = next?.state === 'rework' ? '整改' : next?.state === 'doing' ? '继续' : next?.state === 'done' ? '编辑' : '开始';
+    const action = next ? `<button class="button small primary" data-task-action="open" data-id="${esc(next.item.id)}" aria-label="${verb}第 ${next.index} 步：${next.label}">${verb === '编辑' ? '继续编辑' : verb + '处理'}</button>` : '';
     const done = steps.filter(step => step.state === 'done').length;
     const applicable = steps.filter(step => step.state !== 'skipped').length;
     const camera = cameraById(item.cameraId, item.projectId);
     return `<article class="gt-camera-task">
       <div class="gt-camera-identity"><img loading="lazy" src="${sceneImageSource(camera ? cameraFrameKind(camera) : 'camera')}" alt="">
         <div><h3>${esc(item.cameraName)}</h3><small>${esc(item.cameraId)} · ${esc(item.projectName)}</small></div></div>
-      <div class="gt-task-origin"><strong>${esc(item.batchName)}</strong><small>${esc(item.packageLabel || '未分包')}</small></div>
-      <div class="gt-camera-process">${stepStrip(steps)}<small>已完成 ${done} / ${applicable} 步</small></div>
+
+      <div class="gt-camera-process">${stepStrip(steps)}<small>已完成 ${done} / ${applicable} 步</small>${steps.filter(step => step.state === 'skipped').map(step => `<small class="gt-skip-reason">${esc(step.label)}不适用 · ${esc(step.reason || '不符合本阶段处理条件')}</small>`).join('')}</div>
       <div class="gt-camera-controls"><button class="button small ghost" data-task-action="detail" data-id="${esc(item.id)}">详情</button>${action}</div>
     </article>`;
   }
   function tabsForRole(kind) {
-    const items = kind === 'manager' ? [['overview', '治理进度'], ['batches', '批次与任务'], ['people', '人员与分派'], ['quality', '质量抽查'], ['issues', '问题跟进']]
+    const items = kind === 'manager' ? [['overview', '治理进度'], ['batches', '任务列表'], ['people', '人员进度'], ['quality', '质量抽查'], ['issues', '问题跟进']]
       : [['mine', '我的任务'], ['rework', '整改任务'], ['issues', '问题记录']];
     return `<div class="tabs gt-tabs" role="tablist">${items.map(([id, label]) => `<button class="tab ${taskState.tab === id ? 'on' : ''}" role="tab" aria-selected="${taskState.tab === id}" data-task-action="tab" data-id="${id}">${label}</button>`).join('')}</div>`;
   }
   function taskTable(items, mode = 'default') {
-    const rows = items.map((item, index) => {
+    const rows = items.map(item => {
       const batch = batchFor(item);
       const actions = [];
-      if (mode === 'team' && item.assigneeId === 'team' && !items.slice(0, index).some(entry => entry.packageId === item.packageId)) actions.push(`<button class="button small primary" data-task-action="assign-package" data-id="${esc(item.id)}" data-package="${esc(item.packageId)}">分派工作包</button>`);
-      if (mode === 'quality' && item.statusCode === 'complete' && item.currentSubmission && (item.lastAuditedVersion || 0) < item.currentSubmission.version) actions.push(`<button class="button small primary" data-task-action="audit" data-id="${esc(item.id)}">抽查</button>`);
-      if (mode === 'worker' && ['pending', 'active', 'rework', 'reworking'].includes(item.statusCode)) actions.push(`<button class="button small primary" data-task-action="open" data-id="${esc(item.id)}">${item.statusCode === 'rework' ? '开始整改' : item.statusCode === 'reworking' ? '继续整改' : item.statusCode === 'active' ? '继续处理' : '开始处理'}</button>`);
+      if (mode === 'quality' && needsAudit(item)) actions.push(`<button class="button small primary" data-task-action="audit" data-id="${esc(item.id)}">抽查</button>`);
       if (mode === 'issues' && item.statusCode === 'blocked' && taskRoleKind() === 'manager') actions.push(`<button class="button small ghost" data-task-action="resolve" data-id="${esc(item.id)}">协调后恢复</button>`);
       actions.push(`<button class="button small ghost" data-task-action="detail" data-id="${esc(item.id)}">详情</button>`);
       const cells = [`<strong>${esc(item.projectName || taskProject(item.projectId)?.name || '—')}</strong>`, `<strong>${esc(item.cameraName)}</strong><small class="mono">${esc(item.cameraId)}</small>`, esc(STAGES[item.stage]?.label || item.stageName), `<strong>${esc(item.batchName)}</strong><small>${esc(batch?.createdAt || item.createdAt)}</small>`, esc(item.assignee || '待分派'), statusTag(item), `<div class="gt-row-actions">${actions.join('')}</div>`];
-      if (mode === 'team' || mode === 'worker') cells.unshift(esc(item.packageLabel || '未分包'));
       return cells;
     });
     if (mode === 'quality') {
-      return table(['相机 / 编号', '提交成果', '所属项目 / 批次', '执行人', '提交时间', '操作'], items.map((item, index) => [
+      return table(['相机 / 编号', '提交成果', '所属项目 / 任务', '执行人', '提交时间', '操作'], items.map((item, index) => [
         rows[index][1], `<strong>${esc(STAGES[item.stage].label)}</strong><small>版本 v${item.currentSubmission.version}</small>`,
         `<strong>${esc(item.projectName)}</strong><small>${esc(item.batchName)}</small>`, esc(item.assignee),
         esc(item.currentSubmission.time), rows[index].at(-1)
       ]), '当前项目范围没有待抽查成果');
     }
-    return table(mode === 'team' || mode === 'worker' ? ['工作包', '所属项目', '相机 / 编号', '治理阶段', '批次', '执行人', '状态', '操作'] : ['所属项目', '相机 / 编号', '治理阶段', '批次', '执行人', '状态', '操作'], rows, '当前范围没有治理任务。');
+    return table(['所属项目', '相机 / 编号', '治理阶段', '任务', '执行人', '状态', '操作'], rows, '当前范围没有治理任务。');
   }
-  function assignmentQueue(items) {
-    const packages = new Map();
-    for (const item of items.filter(entry => entry.assigneeId === 'team')) {
-      const key = item.packageId || item.id;
-      if (!packages.has(key)) packages.set(key, []);
-      packages.get(key).push(item);
+  function taskList(batches, items, worker = false) {
+    if (!batches.length) return '<div class="empty">当前范围没有治理任务。</div>';
+    const itemsByTask = new Map();
+    for (const item of items) {
+      if (!itemsByTask.has(item.batchId)) itemsByTask.set(item.batchId, []);
+      itemsByTask.get(item.batchId).push(item);
     }
-    const cards = [...packages.values()].map(group => {
-      const item = group[0];
-      const cameras = new Set(group.map(entry => entry.cameraId)).size;
-      return `<article class="gt-package"><div class="gt-package-heading"><div><strong>${esc(item.packageLabel || '待分派工作包')}</strong><p>${esc(item.projectName)} · ${esc(item.batchName)}</p></div>
-        <button class="button primary small" data-task-action="assign-package" data-id="${esc(item.id)}" data-package="${esc(item.packageId || '')}">分派工作包</button></div>
-        <details><summary>${cameras} 台相机 · ${group.length} 个步骤</summary>${taskTable(group)}</details></article>`;
-    });
-    return `<section class="box"><div class="box-title"><h2>待分派工作包</h2><span class="muted">${packages.size} 个</span></div>${cards.join('') || '<div class="empty">当前没有待分派工作包</div>'}</section>`;
-  }
-  function batchList(recent = false) {
-    const batches = scopedBatches();
-    if (!batches.length) return '<div class="gt-batch-empty">当前范围还没有治理批次</div>';
-    return `<div class="gt-batch-list" aria-label="治理批次列表">${(recent ? batches.slice(0, 3) : batches).map(batch => {
+    return table(['任务名称 / 项目', '治理人员', '已完成 / 总相机', '治理步骤', '状态', '操作'], batches.map(batch => {
+      const rows = itemsByTask.get(batch.id) || [];
+      const cameras = new Map();
+      for (const row of rows) cameras.set(row.cameraId, (cameras.get(row.cameraId) ?? true) && ['complete', 'skipped'].includes(row.statusCode));
+      for (const plan of plansFor(batch.id)) {
+        if (plan.status === '待基础信息治理' && cameras.has(plan.cameraId)) cameras.set(plan.cameraId, false);
+      }
+      const owner = batch.assignee || rows[0]?.assignee || '待指定';
       const status = batchStatus(batch);
-      const statusClass = status === '已完成' ? 'success' : status === '问题待处理' ? 'warn' : 'neutral';
-      const selected = taskState.tab === 'batches' && taskState.batchId === batch.id;
-      return `<article class="gt-batch-row" data-selected="${selected}">
-        <div><strong>${esc(batch.name)}</strong><small>${esc(batch.projectName)} · ${esc(batch.createdAt)}</small></div>
-        <span class="gt-batch-size">${batch.cameraIds.length} 台相机 · ${batch.stages.length} 个阶段</span>
-        <span class="status ${statusClass}">${esc(status)}</span>
-        <button class="button small ghost" data-task-action="batch-detail" data-id="${esc(batch.id)}">${selected ? '当前批次' : '查看任务'}</button></article>`;
-    }).join('')}</div>`;
+      const statusClass = status === '已提交' ? 'success' : ['待整改','待提交','受阻'].includes(status) ? 'warn' : 'neutral';
+      return [`<strong>${esc(batch.name)}</strong><small>${esc(batch.projectName)}</small>`,
+        esc(owner), `${[...cameras.values()].filter(Boolean).length} / ${cameras.size} 台`, esc(batch.stages.map(stage => STAGES[stage].label).join('、')),
+        `<span class="status ${statusClass}">${esc(status)}</span>`,
+        `<div class="gt-row-actions"><button class="button small ghost" data-task-action="batch-detail" data-id="${esc(batch.id)}">查看任务</button>${worker ? '' : `<button class="button small ghost" data-task-action="change-owner" data-id="${esc(batch.id)}">更换治理人</button>`}</div>`];
+    }), '当前没有任务。');
+  }
+  function taskWorkspace(batch, items, worker) {
+    const target = cameraTasks(items);
+    const ready = worker && taskReady(batch), status = batchStatus(batch);
+    return `<section class="box gt-batch-tasks" tabindex="-1"><div class="box-title"><div><h2>${esc(batch.name)}</h2><p>${esc(batch.projectName)} · ${esc(status)}</p></div><div class="gt-detail-actions"><button class="button small ghost" data-task-action="batch-clear">返回任务列表</button>${worker && status !== '已提交' ? `<button class="button small primary" data-task-action="submit-task" data-id="${esc(batch.id)}" ${ready ? '' : 'disabled title="所有相机完成可操作步骤后可提交"'}>提交任务</button>` : ''}</div></div>
+      <div class="toolbar"><div class="gt-filter-group"><label>阶段<select data-task-stage><option value="all">全部阶段</option>${Object.entries(STAGES).map(([id, stage]) => `<option value="${id}" ${taskState.stage === id ? 'selected' : ''}>${stage.label}</option>`).join('')}</select></label><label>状态<select data-task-filter><option value="all">全部状态</option>${Object.entries({...labels, waiting:'待前置', skipped:'不适用'}).filter(([id])=>id !== 'team').map(([id,label])=>`<option value="${id}" ${taskState.filter===id?'selected':''}>${label}</option>`).join('')}</select></label><form class="search" data-task-search>${icon('search')}<input name="q" value="${esc(taskState.search)}" placeholder="搜索相机名称或编号"><button class="visually-hidden" type="submit">搜索</button></form></div><span class="muted">${target.length} 台相机</span></div>
+      ${target.map(cameraCard).join('') || '<div class="empty">没有符合条件的相机。</div>'}</section>`;
   }
   function peopleProgress(items) {
-    const names = [...new Set([...PEOPLE.map(person => person.name), '待分派'])];
+    const names = PEOPLE.map(person => person.name);
     return `<div class="gt-people-grid">${names.map(name => {
-      const assigned = items.filter(item => item.assignee === name || (name === '待分派' && item.assigneeId === 'team'));
-      return `<article class="box gt-person-card"><div class="gt-person-head"><span class="avatar">${esc(name.slice(0, 1))}</span><div><strong>${esc(name)}</strong><small>${assigned.length} 项分配任务</small></div></div><div class="gt-person-stats"><span>完成 <b>${assigned.filter(item => item.statusCode === 'complete').length}</b></span><span>问题 <b>${assigned.filter(item => ['blocked', 'rework', 'reworking'].includes(item.statusCode)).length}</b></span><span>待办 <b>${assigned.filter(item => ['pending', 'active', 'team', 'rework', 'reworking'].includes(item.statusCode)).length}</b></span></div></article>`;
+      const assigned = items.filter(item => item.assignee === name);
+      return `<article class="box gt-person-card"><div class="gt-person-head"><span class="avatar">${esc(name.slice(0, 1))}</span><div><strong>${esc(name)}</strong><small>${new Set(assigned.map(item => item.batchId)).size} 项任务</small></div></div><div class="gt-person-stats"><span>完成步骤 <b>${assigned.filter(item => item.statusCode === 'complete').length}</b></span><span>问题 <b>${assigned.filter(item => ['blocked', 'rework', 'reworking'].includes(item.statusCode)).length}</b></span><span>待办 <b>${assigned.filter(item => ['pending', 'active', 'team', 'rework', 'reworking'].includes(item.statusCode)).length}</b></span></div></article>`;
     }).join('')}</div>`;
   }
   function qualityPanel(items) {
@@ -446,7 +551,7 @@
     return `<section class="box"><div class="box-title"><div><h2>待抽查成果</h2></div><span class="status neutral">${eligible.length} 项待抽查</span></div>${taskTable(eligible, 'quality')}</section><section class="box gt-audit-history"><div class="box-title"><h2>抽查记录</h2><span class="muted">${audits.length} 条</span></div>${auditTable(audits)}</section>`;
   }
   function auditTable(audits) {
-    return table(['相机 / 阶段', '执行人', '提交版本', '抽查人', '结论', '问题 / 时间'], audits.map(audit => [`<strong>${esc(audit.cameraName)}</strong><small>${esc(STAGES[audit.stage]?.label || audit.stageName)}</small>`, esc(audit.executor), `v${audit.submissionVersion}`, esc(audit.auditor), `${badge(audit.result)}${audit.returnScope === 'package' ? `<small>整个任务 · ${audit.affectedItemIds.length} 台</small>` : ''}`, `<span>${esc(audit.issue || '—')}</span><small>${esc(audit.time)}</small>`]), '尚无抽查记录。');
+    return table(['相机 / 阶段', '执行人', '提交版本', '抽查人', '结论', '问题 / 时间'], audits.map(audit => [`<strong>${esc(audit.cameraName)}</strong><small>${esc(STAGES[audit.stage]?.label || audit.stageName)}</small>`, esc(audit.executor), `v${audit.submissionVersion}`, esc(audit.auditor), `${badge(audit.result)}${audit.returnScope === 'package' ? `<small>整个任务 · ${(audit.affectedItemIds || []).length} 个步骤</small>` : ''}`, `<span>${esc(audit.issue || '—')}</span><small>${esc(audit.time)}</small>`]), '尚无抽查记录。');
   }
   function issuePanel(items) {
     const blocked = items.filter(item => ['blocked', 'rework', 'reworking'].includes(item.statusCode));
@@ -454,25 +559,25 @@
   }
   function detailPanel() {
     const item = scopedItems().find(entry => entry.id === taskState.selectedId);
-    if (!item) return '';
+    if (!item || (taskRoleKind() === 'worker' && item.assigneeId !== personIdForRole())) return '';
     const logs = center().logs.filter(entry => entry.itemId === item.id);
     const snapshot = item.currentSubmission?.snapshot;
     const valueLabel = snapshot && (CAMERA_VALUE_LABELS[snapshot.businessValue] || snapshot.businessValue);
-    const summary = snapshot ? item.stage === 'base' ? `相机名称：${snapshot.name || '—'} · 价值：${valueLabel || '—'} · 安装位置：${snapshot.installationPosition || '—'}` : item.stage === 'poi' ? `已挂载 POI：${(snapshot.selectedPois || []).join('、') || '—'}` : `检测配置：${snapshot.config?.name || '—'} · ${snapshot.config?.type || '—'}` : '尚未提交业务成果。';
+    const summary = snapshot ? item.stage === 'base' ? `相机名称：${snapshot.name || '—'} · 价值：${valueLabel || '—'} · 安装位置：${snapshot.installationPosition || '—'}` : item.stage === 'poi' ? `已挂载 POI：${(snapshot.selectedPois || []).join('、') || '—'}` : `检测配置：${snapshot.config?.name || '—'} · ${snapshot.config?.type || '—'}` : '尚未保存业务成果。';
     const stages = stepStrip(cameraSteps(item.batchId, item.cameraId), item.stage);
-    return `<section class="box gt-detail" tabindex="-1" aria-label="任务详情"><div class="box-title"><div><h2>${esc(item.cameraName)} · ${esc(STAGES[item.stage]?.label || item.stageName)}</h2><p>${esc(item.batchName)} · ${esc(item.cameraId)}</p></div><div class="gt-detail-actions">${statusTag(item)}<button class="button small" data-task-action="close-detail">收起详情</button></div></div><div class="detail-content"><div class="gt-detail-facts"><div><span>执行人</span><strong>${esc(item.assignee || '待分派')}</strong></div><div><span>最近提交</span><strong>${esc(item.currentSubmission?.time || '—')}</strong></div><div><span>提交版本</span><strong>${item.currentSubmission ? `v${item.currentSubmission.version}` : '—'}</strong></div><div><span>抽查状态</span><strong>${esc(!item.currentSubmission ? '尚未提交' : item.lastAuditedVersion === item.currentSubmission.version ? item.audits.at(-1)?.result || '已抽查' : '待抽查')}</strong></div></div><div class="gt-task-flow"><h3 class="gt-subtitle">本批次任务阶段</h3>${stages}</div><div class="note">${esc(summary)}</div>${item.issue ? `<div class="note ${item.statusCode === 'blocked' ? 'warn' : ''}"><strong>${esc(item.issue.title || '质量问题')}</strong><p>${esc(item.issue.description || '')}</p><small>${esc(item.issue.reporter || '')} · ${esc(item.issue.time || '')}</small></div>` : ''}<h3 class="gt-subtitle">操作记录</h3><div class="timeline">${logs.length ? logs.slice(0, 8).map(entry => `<div class="timeline-item"><strong>${esc(entry.action)}</strong><span> · ${esc(entry.actor)}</span><small>${esc(entry.time)}${entry.detail ? ` · ${esc(entry.detail)}` : ''}</small></div>`).join('') : '<p class="muted">暂无操作记录。</p>'}</div></div></section>`;
+    return `<section class="box gt-detail" tabindex="-1" aria-label="任务详情"><div class="box-title"><div><h2>${esc(item.cameraName)} · ${esc(STAGES[item.stage]?.label || item.stageName)}</h2><p>${esc(item.batchName)} · ${esc(item.cameraId)}</p></div><div class="gt-detail-actions">${statusTag(item)}<button class="button small" data-task-action="close-detail">收起详情</button></div></div><div class="detail-content"><div class="gt-detail-facts"><div><span>执行人</span><strong>${esc(item.assignee || '待分派')}</strong></div><div><span>最近保存</span><strong>${esc(item.currentSubmission?.time || '—')}</strong></div><div><span>成果版本</span><strong>${item.currentSubmission ? `v${item.currentSubmission.version}` : '—'}</strong></div><div><span>抽查状态</span><strong>${esc(needsAudit(item) ? '可抽查' : item.currentSubmission && item.lastAuditedVersion === item.currentSubmission.version ? item.audits.at(-1)?.result || '已抽查' : '尚未进入抽查')}</strong></div></div><div class="gt-task-flow"><h3 class="gt-subtitle">本任务步骤</h3>${stages}</div><div class="note">${esc(summary)}</div>${item.issue ? `<div class="note ${item.statusCode === 'blocked' ? 'warn' : ''}"><strong>${esc(item.issue.title || '质量问题')}</strong><p>${esc(item.issue.description || '')}</p><small>${esc(item.issue.reporter || '')} · ${esc(item.issue.time || '')}</small></div>` : ''}<h3 class="gt-subtitle">操作记录</h3><div class="timeline">${logs.length ? logs.slice(0, 8).map(entry => `<div class="timeline-item"><strong>${esc(entry.action)}</strong><span> · ${esc(entry.actor)}</span><small>${esc(entry.time)}${entry.detail ? ` · ${esc(entry.detail)}` : ''}</small></div>`).join('') : '<p class="muted">暂无操作记录。</p>'}</div></div></section>`;
   }
   function managerContent(items) {
     if (taskState.tab === 'batches') {
       const batch = scopedBatches().find(entry => entry.id === taskState.batchId);
-      const list = batch ? items.filter(item => item.batchId === batch.id) : items;
-      return `<section class="box"><div class="box-title"><h2>治理批次</h2><span class="muted">${scopedBatches().length} 个批次</span></div>${batchList()}</section><section class="box gt-batch-tasks" tabindex="-1"><div class="box-title"><div><h2>阶段任务</h2>${batch ? `<p>${esc(batch.name)} · ${list.length} 项</p>` : ''}</div>${batch ? '<button class="button ghost small" data-task-action="batch-clear">显示全部任务</button>' : `<span class="muted">${list.length} 项</span>`}</div>${batch ? `<div class="gt-selected-batch-info"><span>${esc(batch.stages.map(stage => STAGES[stage].label).join("、"))}</span><span>执行人 · ${esc(batch.assignees.join("、") || "待分派")}</span><span>等待前置核验 ${plansFor(batch.id).filter(plan => plan.status === "待基础信息治理").length} · 不适用 ${plansFor(batch.id).filter(plan => plan.status === "不适用").length}</span></div>` : ""}${taskTable(list)}</section>`;
+      if (batch) return taskWorkspace(batch, items.filter(item => item.batchId === batch.id), false);
+      return `<section class="box"><div class="box-title"><h2>治理任务</h2><span class="muted">${scopedBatches().length} 项任务</span></div>${taskList(scopedBatches(), items)}</section>`;
     }
-    if (taskState.tab === 'people') return `${assignmentQueue(items)}<section class="box"><div class="box-title"><h2>人员进度</h2><span class="muted">当前项目范围 · 按执行人汇总</span></div><div class="detail-content">${peopleProgress(items)}</div></section>`;
+    if (taskState.tab === 'people') return `<section class="box"><div class="box-title"><h2>人员进度</h2></div><div class="detail-content">${peopleProgress(items)}</div></section>`;
     if (taskState.tab === 'quality') return qualityPanel(items);
     if (taskState.tab === 'issues') return issuePanel(items);
     const batches = scopedBatches();
-    return `${stageProgress(items)}<div class="gt-overview-grid"><section class="box"><div class="box-title"><h2>最近治理批次</h2><button class="button small ghost" data-task-action="tab" data-id="batches">查看全部</button></div>${batchList(true)}</section><section class="box"><div class="box-title"><h2>需要关注</h2><span class="muted">问题与待抽查</span></div><div class="gt-attention-row"><strong>${items.filter(item => item.statusCode === 'blocked').length}</strong><span>受阻阶段</span><button class="button small ghost" data-task-action="tab" data-id="issues">查看问题</button></div><div class="gt-attention-row"><strong>${items.filter(item => item.statusCode === 'complete' && (item.lastAuditedVersion || 0) < (item.currentSubmission?.version || 0)).length}</strong><span>待质量抽查</span><button class="button small ghost" data-task-action="tab" data-id="quality">进入抽查</button></div></section></div><section class="box"><div class="box-title"><div><h2>相机阶段任务</h2></div></div>${taskTable(items.slice(0, 12))}</section>`;
+    return `${stageProgress(items)}<div class="gt-overview-grid"><section class="box"><div class="box-title"><h2>最近任务</h2><button class="button small ghost" data-task-action="tab" data-id="batches">查看全部</button></div>${taskList(batches.slice(0, 3), items)}</section><section class="box"><div class="box-title"><h2>需要关注</h2><span class="muted">问题与待抽查</span></div><div class="gt-attention-row"><strong>${items.filter(item => item.statusCode === 'blocked').length}</strong><span>受阻阶段</span><button class="button small ghost" data-task-action="tab" data-id="issues">查看问题</button></div><div class="gt-attention-row"><strong>${items.filter(needsAudit).length}</strong><span>待质量抽查</span><button class="button small ghost" data-task-action="tab" data-id="quality">进入抽查</button></div></section></div><section class="box"><div class="box-title"><div><h2>相机阶段任务</h2></div></div>${taskTable(items.slice(0, 12))}</section>`;
   }
   function renderContent() {
     if (taskState.projectId !== 'all' && !taskProjects().some(project => project.id === taskState.projectId)) taskState.projectId = 'all';
@@ -482,14 +587,19 @@
     if (!allowedTabs.includes(taskState.tab)) taskState.tab = allowedTabs[0];
     const titles = { manager: '治理任务总览', worker: '相机任务工作台' };
     const projectOptions = taskProjects().map(project => `<option value="${esc(project.id)}" ${taskState.projectId === project.id ? 'selected' : ''}>${esc(project.name)}</option>`).join('');
-    let content = `<header class="gt-workspace-head"><h1>${titles[kind]}</h1><div class="gt-workspace-actions"><label>项目范围<select data-task-project><option value="all">全部授权项目</option>${projectOptions}</select></label>${kind === 'manager' ? `<button class="button primary gt-global-create-batch" data-task-action="new-batch">${icon('plus')} 新建治理批次</button>` : ''}</div></header>`;
+    let content = `<header class="gt-workspace-head"><h1>${titles[kind]}</h1><div class="gt-workspace-actions"><label>项目范围<select data-task-project><option value="all">全部授权项目</option>${projectOptions}</select></label>${kind === 'manager' ? `<button class="button primary gt-global-create-batch" data-task-action="new-batch">${icon('plus')} 新建任务</button>` : ''}</div></header>`;
     content += taskMetrics(items);
     content += tabsForRole(kind);
     if (kind === 'manager') content += managerContent(items);
     else if (taskState.tab === 'issues') content += issuePanel(items);
     else {
-      const target = cameraTasks(items);
-      content += `<section class="box"><div class="toolbar"><div class="gt-filter-group"><label>阶段<select data-task-stage><option value="all">全部阶段</option>${Object.entries(STAGES).map(([id, stage]) => `<option value="${id}" ${taskState.stage === id ? 'selected' : ''}>${stage.label}</option>`).join('')}</select></label><label>状态<select data-task-filter><option value="all">全部状态</option>${Object.entries({...labels, waiting: "待前置", skipped: "不适用"}).map(([id, label]) => `<option value="${id}" ${taskState.filter === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label><form class="search" data-task-search>${icon('search')}<input name="q" value="${esc(taskState.search)}" placeholder="搜索相机、编号或批次"><button class="visually-hidden" type="submit">搜索</button></form></div><span class="muted">${target.length} 项任务</span></div>${target.map(cameraCard).join('') || '<div class="empty">没有符合条件的相机任务。</div>'}</section>`;
+      const owned = new Set(items.map(item => item.batchId));
+      const reworkTasks = new Set(scopedAudits().filter(audit => audit.result === '不合格').map(audit => audit.batchId));
+      const batches = scopedBatches().filter(batch => owned.has(batch.id) && (taskState.tab !== 'rework' || (!batch.submittedAt && reworkTasks.has(batch.id))));
+      const selected = batches.find(batch => batch.id === taskState.batchId);
+      content += selected
+        ? taskWorkspace(selected, items.filter(item => item.batchId === selected.id), true)
+        : `<section class="box"><div class="box-title"><h2>${taskState.tab === 'rework' ? '整改任务列表' : '任务列表'}</h2><span class="muted">${batches.length} 项任务</span></div>${taskList(batches, items, true)}</section>`;
     }
     content += detailPanel();
     return content;
@@ -516,6 +626,8 @@
   function wizardFilterCameras(wizard) {
     let cameras = taskCameras(wizard.projectId);
     const filter = wizard.filter;
+    if (filter.issue === 'review') cameras = cameras.filter(isReviewCamera);
+    if (filter.issue === 'rotate' || filter.issue === 'cross') cameras = cameras.filter(cam => cameraIssues(cam).includes(filter.issue === 'rotate' ? '转动待核验' : '串流待核验'));
     if (filter.query) cameras = cameras.filter(cam => `${cam.name} ${cam.id}`.toLowerCase().includes(filter.query.toLowerCase()));
     if (filter.district !== 'all') cameras = cameras.filter(cam => cam.district === filter.district);
     if (filter.street !== 'all') cameras = cameras.filter(cam => cameraStreet(cam) === filter.street);
@@ -531,46 +643,67 @@
   function selectOptions(values, selected, label) { return `<label>${label}<select data-task-filter-key="${label}">${values.map(([id, name]) => `<option value="${esc(id)}" ${selected === id ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></label>`; }
   function aiOption(value) { return [['all', '全部'], ['done', 'AI 已完成'], ['todo', '待处理'], ['unknown', '未提供']].map(([id, label]) => `<option value="${id}" ${value === id ? 'selected' : ''}>${label}</option>`).join(''); }
   function wizardSummary(wizard) {
-    const cameras = wizard.cameraIds.map(id => taskCameras(wizard.projectId).find(cam => cam.id === id)).filter(Boolean);
-    const evaluated = cameras.flatMap(cam => wizard.stages.map(stage => ({ cam, stage, ...eligibility(cam, stage, wizard.stages) })));
-    const immediate = evaluated.filter(entry => entry.ok && !entry.future), future = evaluated.filter(entry => entry.ok && entry.future), invalid = evaluated.filter(entry => !entry.ok);
-    return { cameras, immediate, future, invalid };
-  }
-  function allocationPreview(wizard, summary) {
-    const entries = [...summary.immediate, ...summary.future];
-    const assignments = allocationPlan(wizard, entries, wizard.projectId);
-    const packages = packageFor(wizard, entries);
-    const tasks = entries.map(entry => ({ ...entry, assignment: assignments.get(entry.cam.id), packageId: packages.get(entry.cam.id).id }));
-    return { assignments, packages: new Set(tasks.map(task => task.packageId)).size, tasks };
+    const ids = new Set(wizard.cameraIds);
+    const cameras = taskCameras(wizard.projectId).filter(cam => ids.has(cam.id));
+    const occupied = occupiedStages(wizard.projectId);
+    const evaluated = cameras.flatMap(cam => wizard.stages.map(stage => ({ cam, stage, ...eligibility(cam, stage, wizard.stages, '', occupied) })));
+    return { cameras, immediate: evaluated.filter(entry => entry.ok && !entry.future), future: evaluated.filter(entry => entry.ok && entry.future), invalid: evaluated.filter(entry => !entry.ok) };
   }
   function allocationPreviewMarkup(wizard, summary) {
-    const preview = allocationPreview(wizard, summary);
-    const rows = wizard.stages.map(stage => {
-      const tasks = preview.tasks.filter(entry => entry.stage === stage);
-      const immediate = tasks.filter(entry => !entry.future).length;
-      const future = tasks.filter(entry => entry.future).length;
-      const packages = new Set(tasks.map(task => task.packageId)).size;
-      const people = wizard.mode === 'team' ? `待分派 ${tasks.length}` : wizard.people.length ? PEOPLE.filter(person => tasks.some(entry => entry.assignment.assigneeId === person.id)).map(person => `${person.name} ${tasks.filter(entry => entry.assignment.assigneeId === person.id).length}`).join(' · ') || '无任务' : '未选择执行人';
-      return `<tr><td>${STAGES[stage].label}</td><td>${immediate}</td><td>${future}</td><td>${packages}</td><td>${esc(people)}</td></tr>`;
-    }).join('');
-    const counts = new Map(wizard.mode === 'team' ? [] : PEOPLE.filter(person => wizard.people.includes(person.id)).map(person => [person.name, 0]));
-    for (const { assignee } of preview.assignments.values()) counts.set(assignee, (counts.get(assignee) || 0) + 1);
-    const cameraCounts = [...counts].map(([name, count]) => `${esc(name)} ${count} 台`).join(' · ');
-    const workload = wizard.mode === 'team' ? '批次创建后，可在“人员与分派”中分配工作包。' : wizard.distribution === 'balance' ? '按项目内待办相机数分配。' : '按本批相机数均分。';
-    return `<section class="gt-allocation-preview"><div class="gt-preview-head"><strong>发布预览</strong><span>${preview.packages} 个预计工作包 · ${workload}</span></div><div class="gt-preview-table-wrap"><table><thead><tr><th>任务阶段</th><th>立即派发</th><th>待基础完成</th><th>工作包</th><th>分配预览</th></tr></thead><tbody>${rows}<tr><th>相机任务数</th><td colspan="3">${preview.assignments.size} 台</td><td>${cameraCounts || "—"}</td></tr></tbody></table></div></section>`;
+    const rows = allocationPlan(wizard, summary);
+    const assigned = rows.filter(person => person.added);
+    return `<section class="gt-allocation-preview"><div class="gt-preview-head"><strong>分配预览</strong><span>将生成 ${assigned.length} 个任务 · 每个任务由一人负责</span></div><div class="gt-preview-table-wrap"><table><thead><tr><th>治理人员</th><th>当前待办相机</th><th>本次分配</th><th>其中转动 / 串流</th></tr></thead><tbody>${rows.map(person => `<tr><th>${esc(person.name)}</th><td>${person.pending} 台</td><td>${person.added} 台</td><td>${person.review} 台</td></tr>`).join('') || '<tr><td colspan="4">请先选择治理人员</td></tr>'}</tbody></table></div></section>`;
+  }
+  function exclusionResults(entries, query) {
+    const term = query.trim().toLowerCase();
+    const matches = entries.filter(({ cam }) => !term || (cam.id + ' ' + cam.name).toLowerCase().includes(term));
+    if (!matches.length) return '没有匹配的排除记录';
+    return `<ul>${matches.slice(0, 10).map(({cam, stage, reason}) =>
+      `<li><strong>${esc(cam.name)}</strong> · ${esc(cam.id)} · ${STAGES[stage].label}：${esc(reason)}</li>`).join('')}</ul>` +
+      (matches.length > 10 ? `<small>显示前 10 条，共 ${matches.length} 条。可按编号定位相机。</small>` : '');
   }
   function wizardBody() {
-    const wizard = taskState.wizard, projectCamerasList = taskCameras(wizard.projectId), cameras = wizardFilterCameras(wizard), selected = wizard.cameraIds.map(id => projectCamerasList.find(cam => cam.id === id)).filter(Boolean);
-    const counts = Object.keys(STAGES).map(stage => [stage, selected.filter(cam => eligibility(cam, stage, wizard.stages).ok).length]);
+    const wizard = taskState.wizard;
+    const cameras = wizardFilterCameras(wizard);
     const summary = wizardSummary(wizard);
-    const moreFilters = ['street', 'source', 'batch', 'runtime', 'aiBase', 'aiPoi', 'aiEvent'].filter(key => wizard.filter[key] !== 'all').length + Number(Boolean(wizard.filter.ids.length));
-    const content = wizard.step === 1 ? `<div class="gt-wizard-project"><label>所属项目<select data-task-wizard-project><option value="" ${wizard.projectId ? '' : 'selected'} disabled>请选择项目</option>${taskProjects().map(item => `<option value="${esc(item.id)}" ${wizard.projectId === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></label></div><div class="gt-wizard-filters gt-main-filters"><label>相机 / 编号<input data-task-wizard-query value="${esc(wizard.filter.query)}" placeholder="搜索名称或编号"></label>${selectOptions([['all', '全部区县'], ...taskInfo(wizard.projectId).districts.map(district => [district, district])], wizard.filter.district, '区县')}</div><details class="gt-extra-filters" ${wizard.filtersExpanded || moreFilters ? 'open' : ''}><summary>更多筛选与编号导入${moreFilters ? `（${moreFilters} 项）` : ''}</summary><div class="gt-wizard-filters">${selectOptions([['all', '全部街道'], ...[...new Set(projectCamerasList.map(cam => cameraStreet(cam)))].map(street => [street, street])], wizard.filter.street, '街道')}${selectOptions([['all', '全部来源'], ...[...new Set(projectCamerasList.map(cam => cam.source))].map(source => [source, source])], wizard.filter.source, '接入来源')}${selectOptions([['all', '全部批次'], ...[...new Set(projectCamerasList.map(cam => cam.sourceBatch))].map(batch => [batch, batch])], wizard.filter.batch, '来源批次')}${selectOptions([['all', '全部状态'], ['normal', '正常'], ['error', '异常'], ['not-started', '未启动']], wizard.filter.runtime, '运行状态')}</div><div class="gt-ai-filters">${[['aiBase', 'AI 基础治理'], ['aiPoi', 'AI POI 挂载'], ['aiEvent', 'AI 事件配置']].map(([key, label]) => `<label>${label}<select data-task-ai-filter="${key}">${aiOption(wizard.filter[key])}</select></label>`).join('')}</div><form class="gt-id-import" data-task-id-import><label>编号清单导入 <small>可用逗号、空格或换行分隔</small><textarea name="ids" placeholder="例如：HZ-C01&#10;HZ-C02">${esc(wizard.filter.idText)}</textarea></label><button class="button small ghost" type="submit">按编号筛选</button><span>${wizard.filter.ids.length ? `已导入 ${wizard.filter.ids.length} 个编号` : '未导入编号'}</span></form></details><div class="gt-select-tools"><span>相机列表 <b>${cameras.length}</b></span><button type="button" class="button small ghost" data-task-action="select-visible">选择当前结果</button><button type="button" class="button small ghost" data-task-action="clear-cameras">清空选择</button></div><div class="gt-camera-options">${cameras.map(cam => `<label class="gt-camera-option"><input type="checkbox" data-task-camera="${esc(cam.id)}" ${wizard.cameraIds.includes(cam.id) ? 'checked' : ''}><span><strong>${esc(cam.name)}</strong><small>${esc(cam.id)} · ${esc(cam.district)} · ${esc(cam.sourceBatch)}</small></span><span class="status neutral">${esc(cam.runtimeState)}</span></label>`).join('') || `<div class="empty">${wizard.projectId ? '没有符合筛选条件的相机' : '选择所属项目后，可在这里勾选相机'}</div>`}</div>`
-      : wizard.step === 2 ? `<div class="gt-stage-options">${Object.entries(STAGES).map(([id, stage]) => `<label class="gt-stage-option"><input type="checkbox" data-task-stage-option="${id}" ${wizard.stages.includes(id) ? 'checked' : ''}><span><strong>${stage.label}</strong><small>${id === 'base' ? '相机档案、安装位置、业务价值判断' : id === 'poi' ? '个人版相机与 POI 关系；场所 AOI 在挂载步骤中完成' : '复用已有检测配置、区域与规则并保存治理版配置'}</small></span><b>${counts.find(entry => entry[0] === id)?.[1] || 0} 台可纳入</b></label>`).join('')}</div>${wizard.stages.length ? `<section class="gt-exclusion"><div><strong>阶段适用性核对</strong><span>${summary.immediate.length} 项立即创建 · ${summary.future.length} 项等待基础信息 · ${summary.invalid.length} 项不适用</span></div>${summary.invalid.length ? `<ul>${summary.invalid.slice(0, 8).map(entry => `<li>${esc(entry.cam.name)} · ${STAGES[entry.stage].label}：${esc(entry.reason)}</li>`).join('')}${summary.invalid.length > 8 ? `<li>另有 ${summary.invalid.length - 8} 项，发布后可在批次查看。</li>` : ''}</ul><label class="gt-ack"><input type="checkbox" data-task-ack ${wizard.acknowledged ? 'checked' : ''}>我已核对原因，创建时排除以上步骤</label>` : ''}</section>` : '<div class="empty">请选择至少一个任务阶段。</div>'}`
-        : `<div class="gt-wizard-summary"><div class="gt-wizard-summary-stats"><span><strong>${summary.cameras.length}</strong> 台相机</span><span><strong>${summary.immediate.length}</strong> 步立即派发</span><span><strong>${summary.future.length}</strong> 步待基础完成</span><span><strong>${summary.invalid.length}</strong> 步不适用</span></div><h3 class="gt-wiz-section">批次与分配</h3><div class="gt-form-grid"><label>批次名称<input data-task-batch-name maxlength="60" value="${esc(wizard.name)}" placeholder="可选，默认自动生成"></label><label>分组字段<select data-task-wiz-setting="groupBy"><option value="district" ${wizard.groupBy === 'district' ? 'selected' : ''}>按区县分组</option><option value="none" ${wizard.groupBy === 'none' ? 'selected' : ''}>不分组</option></select></label><label>每包相机数<input data-task-wiz-setting="packageSize" type="number" min="1" max="500" value="${wizard.packageSize}"></label><label>承接方式<select data-task-wiz-setting="mode"><option value="direct" ${wizard.mode === 'direct' ? 'selected' : ''}>直接分配给执行人</option><option value="team" ${wizard.mode === 'team' ? 'selected' : ''}>稍后由管理员分派</option></select></label>${wizard.mode === 'direct' ? `<label>分配策略<select data-task-wiz-setting="distribution"><option value="even" ${wizard.distribution === 'even' ? 'selected' : ''}>本批相机均分</option><option value="balance" ${wizard.distribution === 'balance' ? 'selected' : ''}>结合现有待办量</option></select></label>` : ''}</div>${wizard.mode === 'direct' ? `<fieldset class="gt-people-picker"><legend>治理执行人 · 支持多选</legend>${PEOPLE.map(person => `<label><input type="checkbox" data-task-person="${person.id}" ${wizard.people.includes(person.id) ? 'checked' : ''}><span>${person.name}</span></label>`).join('')}</fieldset>` : '<div class="note">发布后，管理员可在“人员与分派”中分配工作包。</div>'}${allocationPreviewMarkup(wizard, summary)}${summary.invalid.length ? `<label class="gt-ack"><input type="checkbox" data-task-ack ${wizard.acknowledged ? 'checked' : ''}>我已确认本批次的不适用项与排除原因</label>` : ''}</div>`;
-    return `<div class="modal-wrap" data-backdrop="true"><section class="modal gt-wizard" role="dialog" aria-modal="true" aria-label="新建治理批次"><header class="modal-head"><div><h2>新建治理批次</h2></div><button type="button" class="close-button" data-task-action="close-wizard" aria-label="关闭">${icon('close')}</button></header><div class="gt-wizard-steps">${['选择相机', '选择任务', '分组与分配'].map((label, index) => `<span aria-current="${wizard.step === index + 1 ? 'step' : 'false'}" class="${wizard.step === index + 1 ? 'active' : wizard.step > index + 1 ? 'complete' : ''}"><i>${wizard.step > index + 1 ? '✓' : index + 1}</i>${label}</span>`).join('')}</div><div class="modal-body">${content}<div class="form-error" data-task-error role="alert" hidden></div></div><footer class="modal-footer"><small aria-live="polite" data-wizard-selection>已选 ${selected.length} 台相机${wizard.step > 1 ? ` · ${wizard.stages.length} 个阶段` : ''}</small>${wizard.step > 1 ? '<button type="button" class="button ghost" data-task-action="wizard-back">上一步</button>' : ''}${wizard.step < 3 ? `<button type="button" class="button primary" data-task-action="wizard-next">下一步</button>` : `<button type="button" class="button primary" data-task-action="wizard-publish">创建批次</button>`}</footer></section></div>`;
+    let content;
+    if (wizard.step === 1) {
+      const projects = taskProjects().map(project => `<option value="${esc(project.id)}" ${wizard.projectId === project.id ? 'selected' : ''}>${esc(project.name)}</option>`).join('');
+      content = `<div class="gt-wizard-project"><label>所属项目<select data-task-wizard-project><option value="" disabled ${wizard.projectId ? '' : 'selected'}>请选择项目</option>${projects}</select></label></div>
+        <div class="gt-wizard-filters gt-main-filters"><label>相机名称或编号<input data-task-wizard-query value="${esc(wizard.filter.query)}" placeholder="筛选相机范围"></label>
+        ${selectOptions([['all','全部区县'], ...taskInfo(wizard.projectId).districts.map(d => [d,d])], wizard.filter.district, '区县')}
+        ${selectOptions([['all','全部相机'],['review','转动或串流'],['rotate','转动待核验'],['cross','串流待核验']],wizard.filter.issue,'核验类型')}</div>
+        <details class="gt-extra-filters" ${wizard.filtersExpanded ? 'open' : ''}><summary>更多筛选与编号导入</summary><div class="gt-wizard-filters">
+        ${selectOptions([['all','全部街道'],...[...new Set(taskCameras(wizard.projectId).map(cam=>cameraStreet(cam)))].map(v=>[v,v])],wizard.filter.street,'街道')}
+        ${selectOptions([['all','全部来源'],...[...new Set(taskCameras(wizard.projectId).map(cam=>cam.source))].map(v=>[v,v])],wizard.filter.source,'接入来源')}
+        ${selectOptions([['all','全部来源批次'],...[...new Set(taskCameras(wizard.projectId).map(cam=>cam.sourceBatch))].map(v=>[v,v])],wizard.filter.batch,'来源批次')}
+        ${selectOptions([['all','全部状态'],['normal','正常'],['error','异常'],['not-started','未启动']],wizard.filter.runtime,'运行状态')}</div>
+        <div class="gt-ai-filters">${[['aiBase','AI 基础治理'],['aiPoi','AI POI 挂载'],['aiEvent','AI 事件配置']].map(([key,label])=>`<label>${label}<select data-task-ai-filter="${key}">${aiOption(wizard.filter[key])}</select></label>`).join('')}</div>
+        <form class="gt-id-import" data-task-id-import><label>相机编号清单<textarea name="ids" placeholder="可用空格、逗号或换行分隔">${esc(wizard.filter.idText)}</textarea></label><button class="button small ghost" type="submit">按编号筛选</button></form></details>
+        <div class="gt-select-tools"><span>匹配 <b data-task-match-count>${cameras.length} 台</b>，其中转动或串流 <b data-task-review-count>${cameras.filter(isReviewCamera).length} 台</b></span><button type="button" class="button small ghost" data-task-action="clear-cameras" ${wizard.cameraIds.length ? '' : 'disabled'}>清空已选</button><button type="button" class="button small ghost" data-task-action="select-visible" ${cameras.length ? '' : 'disabled'}>加入全部匹配相机</button></div>`;
+    } else if (wizard.step === 2) {
+      const reasons = new Map();
+      for (const entry of summary.invalid) {
+        const key = STAGES[entry.stage].label + ' · ' + entry.reason;
+        reasons.set(key, (reasons.get(key) || 0) + 1);
+      }
+      content = `<div class="gt-stage-options">${Object.entries(STAGES).map(([id, stage]) => `<label class="gt-stage-option"><input type="checkbox" data-task-stage-option="${id}" ${wizard.stages.includes(id) ? 'checked' : ''}><span><strong>${stage.label}</strong></span></label>`).join('')}</div>
+        <section class="gt-exclusion"><div><strong>阶段适用性</strong><span>立即执行 ${summary.immediate.length} 步 · 等待基础结论 ${summary.future.length} 步 · 排除 ${summary.invalid.length} 步</span></div>
+        ${reasons.size ? `<ul>${[...reasons].map(([reason,count])=>`<li>${esc(reason)}：${count} 步</li>`).join('')}</ul><details class="gt-exception-lookup"><summary>查看排除明细</summary><input type="search" data-exclusion-query aria-label="查找排除的相机" placeholder="按相机名称或编号查找"><div data-exclusion-results aria-live="polite">${exclusionResults(summary.invalid,'')}</div></details><label class="gt-ack"><input type="checkbox" data-task-ack ${wizard.acknowledged?'checked':''}>已核对排除原因</label>` : ''}</section>`;
+    } else {
+      content = `<div class="gt-form-grid"><label>任务名称<input data-task-batch-name maxlength="60" value="${esc(wizard.name)}" placeholder="可选，默认自动命名"></label>
+        <label>分配策略<select data-task-wiz-setting="distribution"><option value="balance" ${wizard.distribution==='balance'?'selected':''}>按当前待办量平衡</option><option value="even" ${wizard.distribution==='even'?'selected':''}>普通相机均分</option></select></label></div>
+        <fieldset class="gt-people-picker"><legend>治理人员</legend>${PEOPLE.map(person=>`<label><input type="checkbox" data-task-person="${person.id}" ${wizard.people.includes(person.id)?'checked':''}>${esc(person.name)}</label>`).join('')}</fieldset>
+        <p class="gt-allocation-note">转动或串流相机按台去重，优先分给待办相机较少的治理人员。</p>
+        ${allocationPreviewMarkup(wizard,summary)}`;
+    }
+    return `<div class="modal-wrap" data-backdrop="true"><section class="modal gt-wizard" role="dialog" aria-modal="true" aria-label="新建治理任务"><header class="modal-head"><h2>新建治理任务</h2><button type="button" class="close-button" data-task-action="close-wizard" aria-label="关闭">${icon('close')}</button></header>
+      <div class="gt-wizard-steps">${['选择相机范围','选择治理阶段','分配策略'].map((label,index)=>`<span aria-current="${wizard.step===index+1?'step':'false'}" class="${wizard.step===index+1?'active':wizard.step>index+1?'complete':''}"><i>${wizard.step>index+1?'✓':index+1}</i>${label}</span>`).join('')}</div>
+      <div class="modal-body">${content}<div class="form-error" data-task-error role="alert" hidden></div></div>
+      <footer class="modal-footer"><small aria-live="polite" data-wizard-selection>已选 ${summary.cameras.length} 台相机${wizard.step>1?' · '+wizard.stages.length+' 个阶段':''}</small>${wizard.step>1?'<button type="button" class="button ghost" data-task-action="wizard-back">上一步</button>':''}${wizard.step<3?'<button type="button" class="button primary" data-task-action="wizard-next">下一步</button>':'<button type="button" class="button primary" data-task-action="wizard-publish">创建并分配</button>'}</footer></section></div>`;
   }
   function openWizard(step = 1) {
-    if (!taskState.wizard) taskState.wizard = { step: 1, projectId: taskState.projectId === 'all' ? '' : taskState.projectId, cameraIds: [], stages: ['base'], name: '', acknowledged: false, people: ['worker-lee', 'worker-chen'], groupBy: 'district', packageSize: 20, mode: 'direct', distribution: 'even', filter: { query: '', district: 'all', street: 'all', source: 'all', batch: 'all', runtime: 'all', aiBase: 'all', aiPoi: 'all', aiEvent: 'all', idText: '', ids: [] } };
+    if (!taskState.wizard) taskState.wizard = { step: 1, projectId: taskState.projectId === 'all' ? '' : taskState.projectId, cameraIds: [], stages: ['base'], name: '', acknowledged: false, people: ['worker-lee', 'worker-chen'], distribution: 'balance', filter: { issue: 'all', query: '', district: 'all', street: 'all', source: 'all', batch: 'all', runtime: 'all', aiBase: 'all', aiPoi: 'all', aiEvent: 'all', idText: '', ids: [] } };
     const previousBody = document.querySelector('.gt-wizard .modal-body');
     const sameStep = taskState.wizard.step === step && previousBody;
     const scrollTop = sameStep ? previousBody.scrollTop : 0;
@@ -585,7 +718,7 @@
   function enterTask(item) {
     if (!item || !taskScopeIds().has(item.projectId) || !taskProject(item.projectId)) return;
     if (taskRoleKind() !== 'worker' || item.assigneeId !== personIdForRole()) { notify('这项任务未分配给当前执行人'); return; }
-    if (item.statusCode === 'blocked') { notify('该阶段已受阻，请先等待问题跟进'); return; }
+    if (!taskEditable(item)) { notify(item.statusCode === 'blocked' ? '该步骤已受阻，请先处理问题' : '此步骤不可编辑'); return; }
     const project = taskProject(item.projectId);
     const config = item.stage === 'event' && taskCity(item.projectId).configs.find(entry => entry.cameraId === item.cameraId);
     if (item.stage === 'event' && !config) { notify('当前相机没有可编辑事件配置，任务不能打开'); return; }
@@ -616,10 +749,11 @@
 
   function reportIssue(itemId, description, severity) {
     const item = center().items.find(entry => entry.id === itemId);
-    if (!item || item.id !== state.cameraTaskContext?.itemId) throw new Error('当前任务已变化，请返回任务列表重试。');
+    if (!taskEditable(item) || item.id !== state.cameraTaskContext?.itemId) throw new Error('当前任务已变化，请返回任务列表重试。');
     const text = String(description || '').trim();
     if (!text) throw new Error('请填写问题描述。');
     const before = copy(center()), previousContext = state.cameraTaskContext, previousDetail = state.detail;
+    item.blockedFrom = item.issue?.auditId ? 'rework' : item.statusCode;
     taskStatus(item, 'blocked');
     item.issue = { title: '执行问题', description: text, severity, reporter: role().person, time: timeNow(), resolved: false };
     log(item, '上报问题', `${severity} · ${text}`);
@@ -665,53 +799,53 @@
     item.issue.resolved = true;
     item.issue.resolvedBy = role().person;
     item.issue.resolvedAt = timeNow();
-    taskStatus(item, 'pending');
-    item.assigneeId = item.originalAssigneeId || item.assigneeId;
-    item.assignee = PEOPLE.find(person => person.id === item.assigneeId)?.name || item.originalAssignee || item.assignee;
+    taskStatus(item, ['rework', 'reworking'].includes(item.blockedFrom) ? 'rework' : 'pending');
+    delete item.blockedFrom;
     log(item, '问题已协调，任务恢复', item.assignee);
     if (!persist()) { store.cameraTaskCenter = before; notify('任务未保存，本机存储不可用'); return; }
-    notify('任务已恢复并回派原执行人');
+    notify(`任务已恢复，由${item.assignee}继续治理`);
     render();
   }
-  function openAssignDialog(item, packageId = '') {
-    const targets = packageId ? center().items.filter(entry => entry.packageId === packageId && entry.assigneeId === 'team') : [item];
-    const cameras = new Set(targets.map(entry => entry.cameraId));
+  function openAssignDialog(batchId) {
+    const batch = scopedBatches().find(entry => entry.id === batchId);
+    if (!batch || taskRoleKind() !== 'manager') return;
+    const items = scopedItems().filter(item => item.batchId === batch.id);
+    const owners = [...new Set(items.map(item => item.assigneeId))];
     openTaskDialog({
-      title: packageId ? '分派工作包' : '分派任务',
-      context: item.batchName,
-      form: `data-task-assign="${esc(item.id)}" data-package="${esc(packageId)}"`,
-      body: dialogFacts([['工作包', item.packageLabel || item.cameraName], ['分派范围', `${cameras.size} 台相机 · ${targets.length} 个待分派步骤`]]) +
-        `<label class="gt-dialog-field">执行人<select name="assigneeId" required><option value="" disabled selected>选择执行人</option>${PEOPLE.map(person => `<option value="${esc(person.id)}">${esc(person.name)}</option>`).join('')}</select></label>`,
-      submitLabel: '确认分派'
+      title: '更换治理人', context: batch.name, form: `data-task-assign="${esc(batch.id)}"`,
+      body: dialogFacts([['当前治理人', [...new Set(items.map(item => item.assignee))].join('、') || '待指定'], ['相机范围', `${new Set(items.map(item => item.cameraId)).size} 台`]]) +
+        `<label class="gt-dialog-field">接手治理人<select name="assigneeId" required><option value="">请选择</option>${PEOPLE.filter(person => owners.length !== 1 || person.id !== owners[0]).map(person => `<option value="${esc(person.id)}">${esc(person.name)}</option>`).join('')}</select></label>`,
+      submitLabel: '确认更换'
     });
   }
-  function assignTeamTask(itemId, assigneeId, packageId = '') {
-    const item = center().items.find(entry => entry.id === itemId), person = PEOPLE.find(entry => entry.id === assigneeId);
-    if (taskRoleKind() !== 'manager' || !item || !taskProject(item.projectId) || item.assigneeId !== 'team' || !person) throw new Error('请选择有效的团队任务和执行人。');
+  function changeTaskOwner(batchId, assigneeId) {
+    const batch = scopedBatches().find(entry => entry.id === batchId), person = PEOPLE.find(entry => entry.id === assigneeId);
+    if (taskRoleKind() !== 'manager' || !batch || !person) throw new Error('请选择有效任务和治理人。');
     const before = copy(center());
-    const targets = packageId ? center().items.filter(entry => entry.packageId === packageId && entry.assigneeId === 'team') : [item];
-    for (const target of targets) {
-      target.assigneeId = person.id; target.assignee = person.name; target.originalAssigneeId ||= person.id; target.originalAssignee ||= person.name;
-      taskStatus(target, 'pending'); log(target, packageId ? '管理员分派工作包' : '管理员分派任务', person.name);
-      for (const downstream of center().items.filter(entry => entry.inheritedFrom === target.id && entry.assigneeId === 'team')) { downstream.assigneeId = person.id; downstream.assignee = person.name; downstream.originalAssigneeId = person.id; downstream.originalAssignee = person.name; taskStatus(downstream, 'pending'); log(downstream, '沿用基础信息任务执行人', person.name); }
+    for (const item of center().items.filter(entry => entry.batchId === batch.id)) {
+      const previous = item.assignee || '待指定';
+      item.assigneeId = person.id; item.assignee = person.name;
+      if (item.statusCode === 'team') taskStatus(item, 'pending');
+      log(item, '更换治理人', `${previous} → ${person.name}`);
     }
-    if (!persist()) { store.cameraTaskCenter = before; throw new Error('分派未保存，本机存储不可用。'); }
-    closeOverlay(); render(); notify(packageId ? `工作包已分派给${person.name}` : `任务已分派给${person.name}`);
+    for (const plan of plansFor(batch.id)) { plan.assigneeId = person.id; plan.assignee = person.name; }
+    batch.assigneeId = person.id; batch.assignee = person.name; batch.assignees = [person.name];
+    if (!persist()) { store.cameraTaskCenter = before; throw new Error('治理人更换未保存，请重试。'); }
+    closeOverlay(); render(); notify(`任务已交给${person.name}`);
   }
   function returnTargets(item, scope) {
-    if (scope !== 'package' || !item.packageId) return [item];
-    return scopedItems().filter(target => target.projectId === item.projectId && target.batchId === item.batchId &&
-      target.packageId === item.packageId && target.stage === item.stage && target.statusCode === 'complete' && target.currentSubmission);
+    return scopedItems().filter(target => target.batchId === item.batchId && target.statusCode === 'complete'
+      && target.currentSubmission && target.sealedVersion && (scope === 'package' || target.cameraId === item.cameraId));
   }
   function returnScopeHint(item, scope) {
-    if (scope !== 'package') return `仅退回这台相机的「${STAGES[item.stage].label}」，派给${item.originalAssignee || item.assignee}整改。`;
-    const count = returnTargets(item, scope).length;
-    return `${item.packageLabel || '当前工作包'}中，${count} 台已提交「${STAGES[item.stage].label}」的相机将分别退回原执行人。其他阶段保持原进度。`;
+    const count = new Set(returnTargets(item, scope).map(target => target.cameraId)).size;
+    return scope === 'package' ? `整个任务的 ${count} 台相机将开放整改，完成后由当前治理人重新提交。`
+      : `仅退回「${item.cameraName}」。该相机的可操作步骤将开放整改。`;
   }
   function openAuditDialog(item) {
     if (!needsAudit(item) || taskRoleKind() !== 'manager') return;
     const submission = item.currentSubmission, snapshot = submission.snapshot || {};
-    const assignee = item.originalAssignee || item.assignee;
+    const assignee = submission.operator || item.assignee;
     let fields;
     if (item.stage === 'base') {
       fields = [['相机名称', snapshot.name], ['安装位置', snapshot.installationPosition], ['业务价值', CAMERA_VALUE_LABELS[snapshot.businessValue] || '待评估']];
@@ -731,7 +865,7 @@
           <label><input type="radio" name="result" value="return">不合格，派回整改</label></div>
         </fieldset>
         <fieldset class="gt-return-fields" hidden disabled>
-          <label class="gt-dialog-field">退回范围<select name="returnScope"><option value="camera">仅当前相机</option><option value="package"${item.packageId ? '' : ' disabled'}>整个任务（同工作包、同阶段）</option></select></label>
+          <label class="gt-dialog-field">退回范围<select name="returnScope"><option value="camera">仅当前相机</option><option value="package">整个任务（全部相机）</option></select></label>
           <p class="gt-dialog-hint gt-return-scope-hint" aria-live="polite">${esc(returnScopeHint(item, 'camera'))}</p>
           <label class="gt-dialog-field">严重程度（选填）<select name="severity"><option value="">未指定</option><option>一般</option><option>重要</option><option>严重</option></select></label>
           <label class="gt-dialog-field">整改要求<textarea name="issue" required maxlength="300" placeholder="描述具体问题与预期修改结果"></textarea></label>
@@ -744,22 +878,27 @@
     if (taskRoleKind() !== 'manager' || !scopedItems().includes(item)) throw new Error('当前角色无权抽查此任务。');
     if (!needsAudit(item)) throw new Error('当前任务没有可抽查的已保存版本。');
     if (values.result === 'return' && !String(values.issue || '').trim()) throw new Error('请填写不合格问题描述。');
-    const returnScope = values.result === 'return' && values.returnScope === 'package' && item.packageId ? 'package' : 'camera';
+    const returnScope = values.result === 'return' && values.returnScope === 'package' ? 'package' : 'camera';
     const targets = values.result === 'return' ? returnTargets(item, returnScope) : [];
     const before = copy(center());
-    const entry = { id: `qa-${Date.now().toString(36)}`, itemId, projectId: item.projectId, batchId: item.batchId, cameraId: item.cameraId, cameraName: item.cameraName, stage: item.stage, stageName: item.stageName, executor: item.originalAssignee || item.assignee, submissionVersion: submission.version, auditor: role().person, time: timeNow(), result: values.result === 'pass' ? '通过' : '不合格', returnScope, affectedItemIds: targets.map(target => target.id), severity: values.result === 'return' ? values.severity || '' : '', issue: values.result === 'return' ? String(values.issue).trim() : '', submission: copy(submission) };
+    const entry = { id: `qa-${Date.now().toString(36)}`, itemId, projectId: item.projectId, batchId: item.batchId, cameraId: item.cameraId, cameraName: item.cameraName, stage: item.stage, stageName: item.stageName, executor: submission.operator || item.assignee, submissionVersion: submission.version, auditor: role().person, time: timeNow(), result: values.result === 'pass' ? '通过' : '不合格', returnScope, affectedItemIds: targets.map(target => target.id), severity: values.result === 'return' ? values.severity || '' : '', issue: values.result === 'return' ? String(values.issue).trim() : '', submission: copy(submission) };
     item.audits.push(entry); item.lastAuditedVersion = submission.version; center().audits.unshift(entry);
     if (values.result === 'return') {
+      const batch = batchFor(item);
+      batch.submittedAt = '';
+      const flagged = new Map();
       for (const target of targets) {
-        target.issue = { title: target === item ? '质量抽查不合格' : '工作包整改', description: entry.issue, severity: entry.severity, reporter: entry.auditor, time: entry.time, resolved: false, auditId: entry.id };
-        target.assigneeId = target.originalAssigneeId || target.assigneeId;
-        target.assignee = target.originalAssignee || target.assignee;
+        delete target.sealedVersion;
+        if (!flagged.has(target.cameraId) || target.stage === item.stage) flagged.set(target.cameraId, target);
+      }
+      for (const target of flagged.values()) {
+        target.issue = { title: '抽查退回整改', description: entry.issue, severity: entry.severity, reporter: entry.auditor, time: entry.time, resolved: false, auditId: entry.id };
         taskStatus(target, 'rework');
-        log(target, target === item ? '抽查不合格，回派整改' : '同工作包回派整改', `提交 v${target.currentSubmission.version} · ${entry.issue}`);
+        log(target, '抽查退回相机', entry.issue);
       }
     } else log(item, '质量抽查通过', `提交 v${submission.version}`);
     if (!persist()) { store.cameraTaskCenter = before; throw new Error('抽查结果未保存，本机存储不可用。'); }
-    closeOverlay(); taskState.selectedId = item.id; render(); notify(entry.result === '通过' ? '抽查结果已保存' : `已退回 ${targets.length} 台相机整改`);
+    closeOverlay(); taskState.selectedId = item.id; render(); notify(entry.result === '通过' ? '抽查结果已保存' : `已退回 ${new Set(targets.map(target => target.cameraId)).size} 台相机整改`);
   }
 
   function actionClick(event) {
@@ -767,7 +906,13 @@
     if (!button) return;
     const action = button.dataset.taskAction, id = button.dataset.id || '';
     event.preventDefault(); event.stopImmediatePropagation();
-    if (['new-batch', 'wizard-publish', 'assign-package', 'audit', 'resolve'].includes(action) && taskRoleKind() !== 'manager') return;
+    if (['new-batch', 'wizard-publish', 'change-owner', 'audit', 'resolve'].includes(action) && taskRoleKind() !== 'manager') return;
+    if (action === 'submit-task') {
+      const batch = scopedBatches().find(entry => entry.id === id);
+      if (taskRoleKind() !== 'worker' || !taskReady(batch)) { notify('当前任务不可提交'); return; }
+      openTaskDialog({ title: '提交治理任务', context: batch.name, form: `data-task-final-submit="${esc(id)}"`, body: '<p>提交后，任务中的相机成果将锁定。管理员退回后可继续整改。</p>', submitLabel: '确认提交' });
+      return;
+    }
     if (action === 'new-batch') { openWizard(); return; }
     if (action === 'close-wizard') { closeWizard(); return; }
     if (action === 'wizard-back') { openWizard(Math.max(1, taskState.wizard.step - 1)); return; }
@@ -776,10 +921,15 @@
       if (wizard.step === 1 && !taskProject(wizard.projectId)) { showWizardError('请先选择所属项目。'); return; }
       if (wizard.step === 1 && !wizard.cameraIds.length) { showWizardError('请至少选择一台相机。'); return; }
       if (wizard.step === 2 && !wizard.stages.length) { showWizardError('请至少选择一个治理阶段。'); return; }
+      if (wizard.step === 2) {
+        const { immediate, future, invalid } = wizardSummary(wizard);
+        if (!immediate.length && !future.length) { showWizardError('所选范围没有适用步骤，请调整选择。'); return; }
+        if (invalid.length && !wizard.acknowledged) { showWizardError('请先核对排除原因。'); return; }
+      }
       openWizard(wizard.step + 1); return;
     }
-    if (action === 'select-visible') { const wizard = taskState.wizard; for (const cam of wizardFilterCameras(wizard)) if (!wizard.cameraIds.includes(cam.id)) wizard.cameraIds.push(cam.id); openWizard(); return; }
-    if (action === 'clear-cameras') { taskState.wizard.cameraIds = []; openWizard(); return; }
+    if (action === 'select-visible') { const wizard = taskState.wizard; wizard.cameraIds = [...new Set([...wizard.cameraIds, ...wizardFilterCameras(wizard).map(cam => cam.id)])]; wizard.acknowledged = false; openWizard(); return; }
+    if (action === 'clear-cameras') { taskState.wizard.cameraIds = []; taskState.wizard.acknowledged = false; openWizard(); return; }
     if (action === 'wizard-publish') {
       const wizard = taskState.wizard; wizard.name = document.querySelector('[data-task-batch-name]')?.value || wizard.name;
       try { createBatch(wizard); closeOverlay(); } catch (error) { showWizardError(error.message); }
@@ -792,14 +942,15 @@
       render(); document.querySelector('.gt-detail')?.focus(); return;
     }
     if (action === 'batch-detail' || action === 'batch-clear') {
-      taskState.tab = 'batches'; taskState.batchId = action === 'batch-clear' ? '' : id; taskState.selectedId = '';
+      if (taskRoleKind() === 'manager') taskState.tab = 'batches';
+      taskState.stage = 'all'; taskState.filter = 'all'; taskState.search = ''; taskState.batchId = action === 'batch-clear' ? '' : id; taskState.selectedId = '';
       render(); document.querySelector('.gt-batch-tasks')?.focus(); return;
     }
     if (action === 'open') { enterTask(center().items.find(item => item.id === id)); return; }
     if (action === 'return') { state.cameraTaskContext = null; state.detail = null; navigate('cameraTasks'); return; }
     if (action === 'report') { if (state.cameraTaskContext) openReportDialog(state.cameraTaskContext.itemId); return; }
     if (action === 'resolve') { resolveIssue(center().items.find(item => item.id === id)); return; }
-    if (action === 'assign-package') { const item = center().items.find(entry => entry.id === id); if (item) openAssignDialog(item, button.dataset.package || ''); return; }
+    if (action === 'change-owner') { openAssignDialog(id); return; }
     if (action === 'audit') { const item = center().items.find(entry => entry.id === id); if (item) openAuditDialog(item); return; }
     if (action === 'close-dialog') { closeOverlay(); return; }
   }
@@ -820,34 +971,46 @@
       form.querySelector('[data-task-error]').hidden = true;
       return;
     }
-    if (target.matches('[data-task-camera]') && taskState.wizard) { const id = target.dataset.taskCamera; taskState.wizard.cameraIds = target.checked ? [...new Set([...taskState.wizard.cameraIds, id])] : taskState.wizard.cameraIds.filter(value => value !== id); document.querySelector('[data-wizard-selection]').textContent = `已选 ${taskState.wizard.cameraIds.length} 台相机`; return; }
     if (target.matches('[data-task-stage-option]') && taskState.wizard) { const id = target.dataset.taskStageOption; taskState.wizard.stages = target.checked ? [...new Set([...taskState.wizard.stages, id])] : taskState.wizard.stages.filter(value => value !== id); taskState.wizard.acknowledged = false; openWizard(taskState.wizard.step); return; }
     if (target.matches('[data-task-ack]') && taskState.wizard) { taskState.wizard.acknowledged = target.checked; return; }
-    if (target.matches('[data-task-person]') && taskState.wizard) { const id = target.dataset.taskPerson; taskState.wizard.people = target.checked ? [...new Set([...taskState.wizard.people, id])] : taskState.wizard.people.filter(value => value !== id); return; }
+    if (target.matches('[data-task-person]') && taskState.wizard) { const id = target.dataset.taskPerson; taskState.wizard.people = target.checked ? [...new Set([...taskState.wizard.people, id])] : taskState.wizard.people.filter(value => value !== id); openWizard(3); return; }
     if (target.matches('[data-task-filter]')) { taskState.filter = target.value; render(); return; }
     if (target.matches('[data-task-stage]')) { taskState.stage = target.value; render(); return; }
     if (target.matches('[data-task-project]')) { taskState.projectId = target.value; taskState.batchId = ''; taskState.selectedId = ''; render(); return; }
     if (target.matches('[data-task-wizard-project]') && taskState.wizard) {
       taskState.wizard.projectId = target.value;
       taskState.wizard.cameraIds = [];
-      taskState.wizard.filter = { query: '', district: 'all', street: 'all', source: 'all', batch: 'all', runtime: 'all', aiBase: 'all', aiPoi: 'all', aiEvent: 'all', idText: '', ids: [] };
+      taskState.wizard.filter = { issue: 'all', query: '', district: 'all', street: 'all', source: 'all', batch: 'all', runtime: 'all', aiBase: 'all', aiPoi: 'all', aiEvent: 'all', idText: '', ids: [] };
       taskState.wizard.acknowledged = false;
       openWizard(taskState.wizard.step); return;
     }
-    if (target.matches('[data-task-wizard-query]') && taskState.wizard) { taskState.wizard.filter.query = target.value; openWizard(); return; }
     if (target.matches('[data-task-filter-key]') && taskState.wizard) {
-      const key = target.dataset.taskFilterKey === '区县' ? 'district' : target.dataset.taskFilterKey === '街道' ? 'street' : target.dataset.taskFilterKey === '接入来源' ? 'source' : target.dataset.taskFilterKey === '来源批次' ? 'batch' : 'runtime';
+      const key = target.dataset.taskFilterKey === '区县' ? 'district' : target.dataset.taskFilterKey === '街道' ? 'street' : target.dataset.taskFilterKey === '接入来源' ? 'source' : target.dataset.taskFilterKey === '来源批次' ? 'batch' : target.dataset.taskFilterKey === '核验类型' ? 'issue' : 'runtime';
       taskState.wizard.filter[key] = target.value; openWizard(); return;
     }
     if (target.matches('[data-task-ai-filter]') && taskState.wizard) { taskState.wizard.filter[target.dataset.taskAiFilter] = target.value; openWizard(); return; }
-    if (target.matches('[data-task-wiz-setting]') && taskState.wizard) { const key = target.dataset.taskWizSetting; taskState.wizard[key] = key === 'packageSize' ? Number(target.value) : target.value; openWizard(taskState.wizard.step); }
+    if (target.matches('[data-task-wiz-setting]') && taskState.wizard) { const key = target.dataset.taskWizSetting; taskState.wizard[key] = target.value; openWizard(taskState.wizard.step); }
   }, true);
   document.addEventListener('input', event => {
-    if (event.target.matches('[data-task-wizard-query]') && taskState.wizard) taskState.wizard.filter.query = event.target.value;
+    if (event.target.matches('[data-exclusion-query]') && taskState.wizard) {
+      document.querySelector('[data-exclusion-results]').innerHTML = exclusionResults(wizardSummary(taskState.wizard).invalid, event.target.value);
+    }
+    if (event.target.matches('[data-task-wizard-query]') && taskState.wizard) {
+      taskState.wizard.filter.query = event.target.value;
+      const cameras = wizardFilterCameras(taskState.wizard);
+      document.querySelector('[data-task-match-count]').textContent = cameras.length + ' 台';
+      document.querySelector('[data-task-review-count]').textContent = cameras.filter(isReviewCamera).length + ' 台';
+      document.querySelector('[data-task-action="select-visible"]').disabled = !cameras.length;
+    }
     if (event.target.matches('[data-task-batch-name]') && taskState.wizard) taskState.wizard.name = event.target.value;
   }, true);
   document.addEventListener('submit', event => {
     const form = event.target;
+    if (form.matches('[data-task-final-submit]')) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      try { submitOwnedTask(form.dataset.taskFinalSubmit); } catch (error) { const message = form.querySelector('[data-task-error]'); message.hidden = false; message.textContent = error.message; }
+      return;
+    }
     if (form.matches('[data-task-id-import]')) {
       event.preventDefault(); event.stopImmediatePropagation();
       const text = String(new FormData(form).get('ids') || ''), ids = [...new Set(text.split(/[\s,，;；]+/).map(value => value.trim()).filter(Boolean))];
@@ -863,7 +1026,7 @@
     }
     if (form.matches('[data-task-assign]')) {
       event.preventDefault(); event.stopImmediatePropagation();
-      try { assignTeamTask(form.dataset.taskAssign, new FormData(form).get('assigneeId'), form.dataset.package || ''); } catch (error) { notify(error.message); }
+      try { changeTaskOwner(form.dataset.taskAssign, new FormData(form).get('assigneeId')); } catch (error) { notify(error.message); }
       return;
     }
     if (form.matches('[data-task-audit]')) {
@@ -872,26 +1035,51 @@
     }
   }, true);
 
-  function openStageTask(itemId, stage) {
-    const item = center().items.find(entry => entry.id === itemId);
-    if (!item || item.stage !== stage || state.cameraTaskContext?.itemId !== item.id) return null;
+  function requireWorkerStep(stage, cameraId) {
+    if (taskRoleKind() !== 'worker') return null;
+    const context = state.cameraTaskContext;
+    const item = context && center().items.find(entry => entry.id === context.itemId);
+    if (!taskEditable(item) || item.stage !== stage || item.cameraId !== cameraId || item.projectId !== currentProject()?.id)
+      throw new Error('请从本人任务中打开可编辑的相机步骤。已提交成果仅在退回后可修改。');
     return item;
   }
   const oldSaveCamera = saveCameraGovernance;
   saveCameraGovernance = function (values, id) {
-    const item = state.cameraTaskContext && openStageTask(state.cameraTaskContext.itemId, 'base');
-    if (!item || item.cameraId !== id) return oldSaveCamera(values, id);
+    const item = requireWorkerStep('base', id);
+    if (!item) return oldSaveCamera(values, id);
     return beginBusinessSave(item, () => oldSaveCamera(values, id));
   };
   const oldSaveRecord = saveRecord;
   saveRecord = function (kind, values, id = '') {
-    const item = state.cameraTaskContext && openStageTask(state.cameraTaskContext.itemId, 'event');
-    if (kind !== 'config' || !item || values.cameraId !== item.cameraId || id && !city().configs.some(config => config.id === id && config.cameraId === item.cameraId)) return oldSaveRecord(kind, values, id);
+    if (taskRoleKind() !== 'worker' || !['config', 'region', 'rule'].includes(kind)) return oldSaveRecord(kind, values, id);
+    const item = requireWorkerStep('event', kind === 'rule' ? state.cameraTaskContext?.cameraId : values.cameraId);
+    const config = city().configs.find(entry => entry.cameraId === item.cameraId);
+    if ((kind === 'config' && config?.id !== id) || (kind === 'region' && config?.regionId !== id)
+      || (kind === 'rule' && (config?.ruleId !== id || city().configs.some(entry => entry.ruleId === id && entry.cameraId !== item.cameraId))))
+      throw new Error('当前任务只能修改本相机的专属配置。');
+    if (kind !== 'config') {
+      const previous = item.statusCode;
+      if (previous === 'complete') taskStatus(item, 'active');
+      try { return oldSaveRecord(kind, values, id); }
+      catch (error) { taskStatus(item, previous); throw error; }
+    }
     return beginBusinessSave(item, () => oldSaveRecord(kind, values, id));
   };
+  const previousDispatch = dispatchAction;
+  dispatchAction = function (action, id = '') {
+    if (taskRoleKind() === 'worker' && action === 'toggle-config') {
+      try {
+        const config = city().configs.find(entry => entry.id === id);
+        const item = requireWorkerStep('event', config?.cameraId);
+        return beginBusinessSave(item, () => previousDispatch(action, id));
+      } catch (error) { notify(error.message); return false; }
+    }
+    return previousDispatch(action, id);
+  };
+  if (window.SeeTimeMapOps) window.SeeTimeMapOps.beforeTaskMountWrite = cameraId => requireWorkerStep('poi', cameraId);
   if (window.SeeTimeMapOps) window.SeeTimeMapOps.onMountSaved = function (cameraId) {
-    const item = state.cameraTaskContext && openStageTask(state.cameraTaskContext.itemId, 'poi');
-    if (!item || item.cameraId !== cameraId) return;
+    const item = requireWorkerStep('poi', cameraId);
+    if (!item) return;
     return beginBusinessSave(item, () => {
       const stored = persist();
       if (!stored) throw new Error('挂载关系已保存，但任务回执未保存；请联系项目管理员核对本机存储。');
@@ -901,5 +1089,6 @@
 
 
 
+  migrateSharedBatches();
   render();
 })();

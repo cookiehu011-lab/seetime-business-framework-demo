@@ -10,7 +10,8 @@
 .gt-wizard .gt-wizard-project { margin-bottom:14px; }
 .gt-wizard .gt-wizard-project label { display:grid; gap:6px; }
 .gt-wizard .gt-wizard-project select { width:min(360px,100%); }
-.gt-wizard .gt-main-filters { grid-template-columns:minmax(0,2fr) minmax(0,1fr); }
+.gt-wizard .gt-main-filters { grid-template-columns:2fr 1fr 1fr; }
+.gt-wizard .gt-allocation-note { font-size:13px; color:#52647b; margin:8px 0 16px; }
 .gt-wizard .gt-extra-filters { margin:4px 0 16px; border-bottom:1px solid #e2e8f0; padding-bottom:12px; }
 .gt-extra-filters summary { width:fit-content; cursor:pointer; color:#315780; font-size:13px; font-weight:600; padding:4px 0; }
 .gt-extra-filters[open] summary { margin-bottom:12px; }
@@ -37,6 +38,8 @@
 .gt-wizard .gt-people-picker label:has(input:checked) { border-color:#bfdbfe; background:#eff6ff; color:#1d4ed8; }
 .gt-wizard .gt-form-grid :is(input,select), .gt-wizard .gt-wizard-filters :is(input,select) { min-width:0; }
 @media(max-width:640px) {
+  .gt-wizard .gt-main-filters { grid-template-columns:1fr; }
+  .gt-wizard .gt-select-tools { flex-wrap:wrap; }
   .modal.gt-wizard { width:calc(100vw - 16px); max-height:96dvh; }
   .gt-wizard .modal-head,.gt-wizard .modal-body,.gt-wizard .modal-footer { padding:12px 14px; }
   .gt-wizard .gt-wizard-summary-stats { grid-template-columns:1fr 1fr; gap:10px 0; }
@@ -46,3 +49,7 @@
   .gt-wizard .gt-select-tools>span { flex:1 1 auto; }
   .gt-wizard .modal-footer small { max-width:10em; }
 }
+
+.gt-exception-lookup { margin-block: 10px; }
+.gt-exception-lookup summary { color: #2563eb; cursor: pointer; }
+.gt-exception-lookup input { margin-block: 8px; width: min(100%, 320px); }

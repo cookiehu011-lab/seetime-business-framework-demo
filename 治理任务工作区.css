@@ -67,7 +67,7 @@
 
 .gt-page .gt-camera-task {
   display: grid;
-  grid-template-columns: minmax(160px,1fr) minmax(135px,.75fr) minmax(320px,1.55fr) auto;
+  grid-template-columns: minmax(160px,1fr) minmax(320px,1.55fr) auto;
   align-items: center;
   gap: 16px;
   padding: 12px 18px;
@@ -86,6 +86,7 @@
 .gt-page .box:has(> .gt-camera-task, > .gt-batch-list) { container-type: inline-size; }
 @container (max-width: 910px) {
   .gt-page .gt-camera-task { grid-template-columns: minmax(0,1fr) auto; gap: 8px 12px; }
+  .gt-camera-process { grid-column: 1; }
   .gt-camera-controls { grid-column: 2; grid-row: 2; }
   .gt-task-origin { text-align: right; }
 }
@@ -99,3 +100,10 @@
   .gt-camera-process .gt-operation-flow { flex-wrap: wrap; }
   .gt-camera-controls { margin-left: auto; }
 }
+
+.gt-camera-process .gt-skip-reason { color: #735521; }
+.gt-camera-process li[data-state=skipped] b { border-style: dashed; color: #8895a5; }
+.gt-batch-tasks .box-title, .gt-batch-tasks .toolbar { flex-wrap: wrap; gap: 10px; }
+.gt-batch-tasks .gt-detail-actions { margin-left: auto; }
+.gt-batch-tasks .gt-filter-group { flex-wrap: wrap; }
+.gt-batch-tasks .gt-filter-group input { max-width: 100%; }
