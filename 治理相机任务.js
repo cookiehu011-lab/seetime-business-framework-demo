@@ -20,7 +20,10 @@
   ROLES.govProjectManager = taskRole('治理管理员', '王主任', '创建任务 · 分配治理人 · 质量抽查', ['workspace', 'projects', 'projectOverview', 'projectConfig', 'cameraTasks']);
   ROLES.govOutsourceWorkerA = taskRole('治理执行人', '李同学', '执行相机任务 · 处理整改');
   ROLES.govOutsourceWorkerB = taskRole('治理执行人', '陈同学', '执行相机任务 · 处理整改');
-  ROLES.admin.allowed = [...new Set([...ROLES.admin.allowed, 'cameraTasks'])];
+  const executorRoles = ['govOutsourceWorkerA', 'govOutsourceWorkerB'];
+  for (const [id, profile] of Object.entries(ROLES)) {
+    if (!executorRoles.includes(id) && profile.allowed.includes('workspace') && !profile.allowed.includes('cameraTasks')) profile.allowed.push('cameraTasks');
+  }
 
   store.cameraTaskCenter ||= { version: 1, batches: [], items: [], plans: [], audits: [], logs: [] };
   const center = () => {
@@ -106,8 +109,8 @@
     }
     data.namesNormalized = true;
   }
-  const taskState = { homeStatus: '全部任务', tab: 'batches', batchId: '', filter: 'all', stage: 'all', search: '', selectedId: '', projectId: 'all', wizard: null, pendingSave: null };
-  const taskRoleKind = () => ['govOutsourceWorkerA', 'govOutsourceWorkerB'].includes(store.session.role) ? 'worker' : ['admin', 'govProjectManager'].includes(store.session.role) ? 'manager' : '';
+  const taskState = { homeStatus: '全部任务', tab: 'overview', batchId: '', filter: 'all', stage: 'all', search: '', selectedId: '', projectId: 'all', wizard: null, pendingSave: null };
+  const taskRoleKind = () => executorRoles.includes(store.session.role) ? 'worker' : can('cameraTasks') ? 'manager' : '';
   const personIdForRole = () => store.session.role === 'govOutsourceWorkerA' ? 'worker-lee'
     : store.session.role === 'govOutsourceWorkerB' ? 'worker-chen' : '';
   const timeNow = () => new Date().toLocaleString('zh-CN', { hour12: false });
@@ -268,6 +271,8 @@
     if (!persist()) { store.cameraTaskCenter = before; throw new Error('任务未保存，请重试。'); }
     taskState.wizard = null;
     taskState.tab = 'batches';
+    taskState.projectId = project.id;
+    taskState.homeStatus = '全部任务';
     taskState.batchId = taskIds.length === 1 ? taskIds[0] : '';
     render();
     notify('已创建 ' + taskIds.length + ' 个任务并分配给治理人员');
@@ -518,7 +523,7 @@
     </article>`;
   }
   function tabsForRole(kind) {
-    const items = kind === 'manager' ? [['batches', '任务列表'], ['people', '人员进度'], ['quality', '质量抽查']]
+    const items = kind === 'manager' ? [['overview', '项目看板'], ['batches', '任务列表'], ['people', '人员进度'], ['quality', '质量抽查']]
       : [['mine', '我的任务'], ['rework', '整改任务']];
     return `<div class="tabs gt-tabs" role="tablist">${items.map(([id, label]) => `<button class="tab ${taskState.tab === id ? 'on' : ''}" role="tab" aria-selected="${taskState.tab === id}" data-task-action="tab" data-id="${id}">${label}</button>`).join('')}</div>`;
   }
@@ -607,7 +612,31 @@
     const stages = stepStrip(cameraSteps(item.batchId, item.cameraId), item.stage);
     return `<section class="box gt-detail" tabindex="-1" aria-label="任务详情"><div class="box-title"><div><h2>${esc(item.cameraName)} · ${esc(STAGES[item.stage]?.label || item.stageName)}</h2><p>${esc(item.batchName)} · ${esc(item.cameraId)}</p></div><div class="gt-detail-actions">${statusTag(item)}<button class="button small" data-task-action="close-detail">收起详情</button></div></div><div class="detail-content"><div class="gt-detail-facts"><div><span>执行人</span><strong>${esc(item.assignee || '待分派')}</strong></div><div><span>最近保存</span><strong>${esc(item.currentSubmission?.time || '—')}</strong></div><div><span>成果版本</span><strong>${item.currentSubmission ? `v${item.currentSubmission.version}` : '—'}</strong></div><div><span>抽查状态</span><strong>${esc(needsAudit(item) ? '可抽查' : item.currentSubmission && item.lastAuditedVersion === item.currentSubmission.version ? item.audits.at(-1)?.result || '已抽查' : '尚未进入抽查')}</strong></div></div><div class="gt-task-flow"><h3 class="gt-subtitle">本任务步骤</h3>${stages}</div><div class="note">${esc(summary)}</div>${item.issue ? `<div class="note ${item.statusCode === 'blocked' ? 'warn' : ''}"><strong>${esc(item.issue.title || '质量问题')}</strong><p>${esc(item.issue.description || '')}</p><small>${esc(item.issue.reporter || '')} · ${esc(item.issue.time || '')}</small></div>` : ''}<h3 class="gt-subtitle">操作记录</h3><div class="timeline">${logs.length ? logs.slice(0, 8).map(entry => `<div class="timeline-item"><strong>${esc(entry.action)}</strong><span> · ${esc(entry.actor)}</span><small>${esc(entry.time)}${entry.detail ? ` · ${esc(entry.detail)}` : ''}</small></div>`).join('') : '<p class="muted">暂无操作记录。</p>'}</div></div></section>`;
   }
+  function projectDashboard(items) {
+    const tasks = scopedBatches();
+    const statuses = tasks.map(batchStatus);
+    const eligible = new Set(items.filter(needsAudit).map(item => item.batchId));
+    const cameras = new Set(items.map(item => item.cameraId));
+    const owners = new Set(tasks.map(task => task.assigneeId).filter(Boolean));
+    const totals = ['全部任务', '治理中', '待整改', '待提交', '已提交'];
+    if (statuses.includes('待分派')) totals.push('待分派');
+    const metrics = totals.map(label => {
+      const count = label === '全部任务' ? tasks.length : statuses.filter(status => status === label).length;
+      return `<button type="button" data-task-action="dashboard-status" data-id="${label}"><span>${label}</span><strong>${count}<small>项</small></strong></button>`;
+    }).join('');
+    const waiting = center().plans.filter(plan => plan.projectId === taskState.projectId && plan.status === '待基础信息治理');
+    const rows = Object.entries(STAGES).map(([stage, config]) => {
+      const steps = items.filter(item => item.stage === stage && item.statusCode !== 'skipped');
+      const total = steps.length + waiting.filter(plan => plan.stage === stage).length;
+      const done = steps.filter(step => step.statusCode === 'complete').length;
+      return `<div class="gt-board-stage"><span>${config.label}</span><progress value="${done}" max="${total || 1}" aria-label="${config.label}已完成步骤"></progress><b>${done} / ${total} 步</b></div>`;
+    }).join('');
+    return `<section class="box gt-project-board"><div class="box-title"><h2>项目任务概况</h2><span class="muted">覆盖 ${cameras.size} 台相机</span></div><div class="gt-board-metrics">${metrics}</div></section>
+      <div class="gt-board-columns"><section class="box"><div class="box-title"><h2>治理阶段进度</h2><span class="muted">已完成 / 适用步骤</span></div><div class="gt-board-body">${rows}</div></section>
+      <section class="box"><div class="box-title"><h2>人员与抽查</h2></div><div class="gt-board-body"><div class="gt-board-link"><span>已承接任务的治理人</span><b>${owners.size} 人</b><button class="button small ghost" data-task-action="tab" data-id="people">查看人员进度</button></div><div class="gt-board-link"><span>有待抽查成果的任务</span><b>${eligible.size} 项</b><button class="button small ghost" data-task-action="tab" data-id="quality">进入抽查</button></div></div></section></div>`;
+  }
   function managerContent(items) {
+    if (taskState.tab === 'overview') return projectDashboard(items);
     if (taskState.tab === 'batches') {
       const batch = scopedBatches().find(entry => entry.id === taskState.batchId);
       if (batch) return taskWorkspace(batch, items.filter(item => item.batchId === batch.id), false);
@@ -619,12 +648,17 @@
   function renderContent() {
     if (taskState.projectId !== 'all' && !taskProjects().some(project => project.id === taskState.projectId)) taskState.projectId = 'all';
     const kind = taskRoleKind();
+    if (kind === 'manager' && taskState.projectId === 'all') {
+      const projects = taskProjects();
+      const last = localStorage.getItem('gt-project-' + store.session.role);
+      taskState.projectId = projects.find(project => project.id === last)?.id || currentProject()?.id || projects[0]?.id || '';
+    }
     const items = scopedItems().filter(item => kind !== 'worker' || item.assigneeId === personIdForRole());
-    const allowedTabs = kind === 'manager' ? ['batches', 'people', 'quality'] : ['mine', 'rework'];
+    const allowedTabs = kind === 'manager' ? ['overview', 'batches', 'people', 'quality'] : ['mine', 'rework'];
     if (!allowedTabs.includes(taskState.tab)) taskState.tab = allowedTabs[0];
     const titles = { manager: '治理任务总览', worker: '相机任务工作台' };
     const projectOptions = taskProjects().map(project => `<option value="${esc(project.id)}" ${taskState.projectId === project.id ? 'selected' : ''}>${esc(project.name)}</option>`).join('');
-    let content = `<header class="gt-workspace-head"><h1>${titles[kind]}</h1><div class="gt-workspace-actions"><label>项目范围<select data-task-project><option value="all">全部授权项目</option>${projectOptions}</select></label>${kind === 'manager' ? `<button class="button primary gt-global-create-batch" data-task-action="new-batch">${icon('plus')} 新建任务</button>` : ''}</div></header>`;
+    let content = `<header class="gt-workspace-head"><h1>${titles[kind]}</h1><div class="gt-workspace-actions"><label>当前项目<select data-task-project>${kind === 'worker' ? '<option value="all">全部授权项目</option>' : ''}${projectOptions}</select></label>${kind === 'manager' ? `<button class="button primary gt-global-create-batch" data-task-action="new-batch">${icon('plus')} 新建任务</button>` : ''}</div></header>`;
     content += tabsForRole(kind);
     if (kind === 'manager') content += managerContent(items);
     else {
@@ -646,7 +680,7 @@
   const previousSignIn = signIn;
   signIn = function (id) {
     if (id !== store.session.role && ROLES[id]) {
-      Object.assign(taskState, { auditPerson: '', auditTask: '', homeStatus: '全部任务', tab: 'batches', selectedId: '', batchId: '', stage: 'all', filter: 'all', search: '', projectId: 'all', wizard: null });
+      Object.assign(taskState, { auditPerson: '', auditTask: '', homeStatus: '全部任务', tab: 'overview', selectedId: '', batchId: '', stage: 'all', filter: 'all', search: '', projectId: 'all', wizard: null });
       state.cameraTaskContext = null;
       state.detail = null;
     }
@@ -654,7 +688,7 @@
   };
   const previousRender = render;
   render = function () {
-    if (state.route === 'cameraTasks') { renderTaskCenter(); return; }
+    if (state.route === 'cameraTasks' && can('cameraTasks')) { renderTaskCenter(); return; }
     previousRender();
   };
 
@@ -930,6 +964,7 @@
       return;
     }
     if (action === 'audit-scope') { taskState.auditTask = id; taskState.selectedId = ''; render(); return; }
+    if (action === 'dashboard-status') { taskState.tab = 'batches'; taskState.batchId = ''; taskState.homeStatus = id; render(); return; }
     if (action === 'home-filter') { taskState.homeStatus = id; render(); return; }
     if (action === 'tab') { taskState.batchId = ''; taskState.tab = id; taskState.selectedId = ''; render(); return; }
     if (action === 'close-detail') { taskState.selectedId = ''; render(); return; }
@@ -976,7 +1011,7 @@
     if (target.matches('[data-people-owner]') && taskRoleKind() === 'manager') {
       taskState.peopleOwner = target.value; taskState.batchId = ''; taskState.selectedId = ''; render(); return;
     }
-    if (target.matches('[data-task-project]')) { taskState.peopleOwner = ''; taskState.projectId = target.value; taskState.batchId = ''; taskState.selectedId = ''; render(); return; }
+    if (target.matches('[data-task-project]')) { taskState.peopleOwner = ''; taskState.homeStatus = '全部任务'; taskState.projectId = target.value; if (taskRoleKind() === 'manager') localStorage.setItem('gt-project-' + store.session.role, target.value); taskState.batchId = ''; taskState.selectedId = ''; render(); return; }
     if (target.matches('[data-task-wizard-project]') && taskState.wizard) {
       taskState.wizard.projectId = target.value;
       taskState.wizard.cameraIds = [];
