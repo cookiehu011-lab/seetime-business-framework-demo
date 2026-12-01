@@ -107,3 +107,7 @@
 .gt-batch-tasks .gt-detail-actions { margin-left: auto; }
 .gt-batch-tasks .gt-filter-group { flex-wrap: wrap; }
 .gt-batch-tasks .gt-filter-group input { max-width: 100%; }
+
+.gt-owner-heading { display: flex; align-items: baseline; gap: 10px; padding: 14px 18px 9px; }
+.gt-owner-heading small { color: var(--text-secondary,#64748b); }
+.gt-owner-tasks + .gt-owner-tasks { border-top: 1px solid #e2e8f0; }
