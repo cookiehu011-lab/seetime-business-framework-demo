@@ -299,6 +299,6 @@
    else{r.mounts=[];r.sources={};r.review=null;r.unmountable={reason,actor:role().person,time:timestamp()};r.issue='无法挂载';r.note=reason;}
   });return true;
  }
- window.SeeTimeOps={records:()=>projectCameras().map(cam=>({...cam,ops:raw(cam.id)})),record,status,limitations,openCamera,selectPoi,decidePre,confirm,saveMount:saveSelectedMount,markUnable,saveMapDecision,saveMapPreReview,exclude:excludeCamera,restore:restoreCamera,savePoi,onBaseValueChange,beforeProjectSwitch,prepareBaseSave,rollbackBaseSave,prepareSessionSave,afterCitySwitch};
+ window.SeeTimeOps={ensureCity:cityData,records:()=>projectCameras().map(cam=>({...cam,ops:raw(cam.id)})),record,status,limitations,openCamera,selectPoi,decidePre,confirm,saveMount:saveSelectedMount,markUnable,saveMapDecision,saveMapPreReview,exclude:excludeCamera,restore:restoreCamera,savePoi,onBaseValueChange,beforeProjectSwitch,prepareBaseSave,rollbackBaseSave,prepareSessionSave,afterCitySwitch};
  render();
 })();

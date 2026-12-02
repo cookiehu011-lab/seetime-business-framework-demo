@@ -443,6 +443,7 @@
     const session = store.session;
     Object.assign(store, latest, { session });
     knownRevision = center().writeRevision || '';
+    linkExampleCameras();
     return true;
   }
   function taskWriteStamp(data, id) {
@@ -813,7 +814,32 @@
     content += detailPanel();
     return content;
   }
+  function linkExampleCameras() {
+    store.cities.hz.cameras.forEach((camera,index) => {
+      if (!camera.governanceExampleProject) return;
+      const project = PROJECTS.find(p => p.id === camera.governanceExampleProject);
+      if (project && !project.cameraIndexes.includes(index)) project.cameraIndexes.push(index);
+    });
+  }
+  let loadingExamples = false;
+  function loadExamples() {
+    if (loadingExamples || center().examplesV1 || !taskProject('hz-public')) return;
+    loadingExamples = true;
+    writeTask('', () => {
+      if (!center().examplesV1) {
+        const before = copy(store);
+        try {
+          addGovernanceExamples(store, PROJECTS, PEOPLE);
+          if (!persist()) throw new Error('示例未保存，请刷新重试');
+        } catch (error) { Object.assign(store,before); throw error; }
+      }
+      linkExampleCameras();
+      render();
+    }).finally(() => { loadingExamples = false; });
+  }
+  linkExampleCameras();
   function renderTaskCenter() {
+    loadExamples();
     document.getElementById('app').innerHTML = shell(`<div class="gt-page">${renderContent()}</div>`);
     document.title = `${MODULES.cameraTasks.name} · SeeTime`;
   }
