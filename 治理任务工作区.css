@@ -133,3 +133,10 @@
 .gt-board-stage b,.gt-board-link b { text-align: right; }
 .gt-board-stage progress { width: 100%; accent-color: #2563eb; height: 7px; }
 @media(max-width:850px){.gt-board-columns { grid-template-columns: 1fr; }.gt-board-stage { grid-template-columns: auto 1fr auto; }}
+
+.gt-remediation { display: grid; gap: 4px; padding: 8px 10px; margin-block: 6px; border-radius: 6px; background: #fff7ed; color: #85400f; overflow-wrap: anywhere; }
+.gt-remediation span { white-space: pre-wrap; }
+.gt-operation-head .gt-remediation { grid-column: 1 / -1; }
+.gt-evidence summary { cursor: pointer; color: #2563eb; padding-block: 6px; }
+.gt-evidence[open] { min-width: min(300px, 100%); }
+.gt-evidence .region-preview { max-width: 440px; }

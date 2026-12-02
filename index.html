@@ -326,7 +326,7 @@ function currentProject(){return visibleProjects().find(p=>p.id===state.projectI
 function camerasForProject(p){if(!p)return [];return p.cameraIndexes.map(i=>{
  const cam=store.cities[p.cityKey].cameras[i];if(!cam)return null;
  const sourceId=p.id.endsWith('public')?(i%2?'s2':'s1'):'s3',source=store.cities[p.cityKey].sources.find(s=>s.id===sourceId);
- return {...cam,sourceId,source:source?.name||cam.source,sourceBatch:({s1:'城市平台批次 · 2026-10',s2:'区县共享批次 · 2026-09',s3:'重点区域批次 · 2026-08'})[sourceId],runtimeState:cam.runtimeState||(i%3===2?'未启动':cam.state==='离线'||cam.quality!=='清晰'?'异常':'正常'),coverState:cam.coverState||(i%3===2?'无':'有'),governanceState:cam.governedAt?'已治理':i%3===0?'已治理':'未治理',projectId:p.id,candidatePoiId:'p'+(i%3+1),mountedPoiId:i===2||i===3||i===5?'p'+(i%3+1):'',personalSubscribed:p.cityKey==='hz'&&i===1||i!==1&&i!==4,governanceSubscribed:i%3!==2,analysisState:i===4?'待分析':'已完成'};
+ return {...cam,sourceId,source:source?.name||cam.source,sourceBatch:({s1:'城市平台批次 · 2026-10',s2:'区县共享批次 · 2026-09',s3:'重点区域批次 · 2026-08'})[sourceId],runtimeState:cam.runtimeState||(i%3===2?'未启动':cam.state==='离线'||cam.quality!=='清晰'?'异常':'正常'),coverState:cam.coverState||(i%3===2?'无':'有'),governanceState:cam.governedAt?'已治理':i%3===0?'已治理':'未治理',projectId:p.id,candidatePoiId:'p'+(i%3+1),mountedPoiId:i===2||i===3||i===5?'p'+(i%3+1):'',personalSubscribed:cam.personalSubscribed??(p.cityKey==='hz'&&i===1||i!==1&&i!==4),governanceSubscribed:cam.governanceSubscribed??(i%3!==2),analysisState:i===4?'待分析':'已完成'};
 }).filter(Boolean)}
 function projectCameras(){return camerasForProject(currentProject())}
 function cameraPoi(cam,candidate=false){return city().pois.find(p=>p.id===cam?.[candidate?'candidatePoiId':'mountedPoiId'])}
@@ -913,11 +913,11 @@ dynamicAnalysisPage=function(){return visualBaseDynamicAnalysisPage().replace(/<
 <script src="平台分析配置.js?v=position-library-20261125-hierarchy"></script>
 <script src="平台项目运营看板.js?v=20261110-filter2"></script>
 <link rel="stylesheet" href="治理相机任务.css?v=20261201-task-submit">
-<script src="治理相机任务.js?v=20261202-required"></script>
+<script src="治理相机任务.js?v=20261202-governance-fixes"></script>
 
 <link rel="stylesheet" href="seetime-design-tokens.css">
 <link rel="stylesheet" href="seetime-light.css?v=20261120-shared-navigation">
-<link rel="stylesheet" href="治理任务工作区.css?v=20261201-project-board">
+<link rel="stylesheet" href="治理任务工作区.css?v=20261202-governance-fixes">
 <style>.task-other-accounts{margin-top:16px}.task-other-accounts summary{padding:8px 0;cursor:pointer;color:var(--text-secondary)}.task-other-accounts[open] summary{margin-bottom:8px}</style>
 <link rel="stylesheet" href="治理任务弹窗.css?v=20261201-task-submit">
 <link rel="stylesheet" href="治理批次向导.css?v=20261201-project-board">
