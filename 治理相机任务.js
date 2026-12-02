@@ -917,7 +917,7 @@
           <label class="gt-dialog-field">退回范围<select name="returnScope"><option value="camera">仅当前相机</option><option value="package">整个任务（全部相机）</option></select></label>
           <p class="gt-dialog-hint gt-return-scope-hint" aria-live="polite">${esc(returnScopeHint(item, 'camera'))}</p>
           <label class="gt-dialog-field">严重程度（选填）<select name="severity"><option value="">未指定</option><option>一般</option><option>重要</option><option>严重</option></select></label>
-          <label class="gt-dialog-field">整改要求<textarea name="issue" required maxlength="300" placeholder="描述具体问题与预期修改结果"></textarea></label>
+          <label class="gt-dialog-field">整改要求（必填）<textarea name="issue" required maxlength="300" placeholder="描述具体问题与预期修改结果"></textarea></label>
         </fieldset>`,
       submitLabel: '确认通过'
     });
@@ -926,7 +926,7 @@
     const item = center().items.find(entry => entry.id === itemId), submission = item?.currentSubmission;
     if (taskRoleKind() !== 'manager' || !scopedItems().includes(item)) throw new Error('当前角色无权抽查此任务。');
     if (!needsAudit(item)) throw new Error('当前任务没有可抽查的已保存版本。');
-    if (values.result === 'return' && !String(values.issue || '').trim()) throw new Error('请填写不合格问题描述。');
+    if (values.result === 'return' && !String(values.issue || '').trim()) throw new Error('请填写整改要求。');
     const returnScope = values.result === 'return' && values.returnScope === 'package' ? 'package' : 'camera';
     const targets = values.result === 'return' ? returnTargets(item, returnScope) : [];
     const before = copy(center());
