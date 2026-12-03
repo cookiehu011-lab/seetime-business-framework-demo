@@ -582,7 +582,7 @@
     return `<section class="box"><div class="gt-home-toolbar"><div class="gt-home-filters" role="group" aria-label="按任务状态筛选">${filters.map(label => `<button type="button" data-task-action="home-filter" data-id="${label}" aria-pressed="${selected === label}">${label} <b>${label === '全部任务' ? tasks.length : counts.get(label) || 0}</b></button>`).join('')}</div>${!worker && pendingAudit ? `<button class="button small ghost" data-task-action="tab" data-id="quality">可抽查任务 ${pendingAudit} 项</button>` : ''}</div>${visible.length ? taskList(visible, items, worker) : '<div class="empty">当前范围没有符合条件的任务。</div>'}</section>`;
   }
   function needsAudit(item) {
-    return item?.statusCode === 'complete' && item.sealedVersion && item.sealedVersion === item.currentSubmission?.version && (item.lastAuditedVersion || 0) < item.currentSubmission.version;
+    return item?.statusCode === 'complete' && batchFor(item)?.submittedAt && item.sealedVersion && item.sealedVersion === item.currentSubmission?.version && (item.lastAuditedVersion || 0) < item.currentSubmission.version;
   }
   function statusTag(item) { return `<span class="status ${['rework', 'reworking'].includes(item.statusCode) ? 'warn' : item.statusCode === 'complete' ? 'success' : item.statusCode === 'team' ? 'neutral' : ''}">${esc(taskStageStatus(item))}</span>`; }
   function cameraSteps(batchId, cameraId) {
@@ -665,7 +665,7 @@
       return [`<strong>${esc(batch.name)}</strong><small>${esc(batch.projectName)}</small>`,
         ...(personnel || worker ? [] : [esc(owner)]), `${[...cameras.values()].filter(Boolean).length} / ${cameras.size} 台`, ...(personnel ? [esc(batch.stages.map(stage => STAGES[stage].label).join('、'))] : []),
         `<span class="status ${statusClass}">${esc(status)}</span>`,
-        `<div class="gt-row-actions"><button class="button small ghost" data-task-action="batch-detail" data-id="${esc(batch.id)}">${personnel ? '查看相机' : '查看任务'}</button>${worker ? '' : `<button class="button small ghost" data-task-action="change-owner" data-id="${esc(batch.id)}">更换治理人</button>`}</div>`];
+        `<div class="gt-row-actions"><button class="button small ghost" data-task-action="batch-detail" data-id="${esc(batch.id)}">${personnel ? '查看相机' : '查看任务'}</button>${worker || batch.submittedAt ? '' : `<button class="button small ghost" data-task-action="change-owner" data-id="${esc(batch.id)}">更换治理人</button>`}</div>`];
     }), '当前没有任务。');
   }
   function taskWorkspace(batch, items, worker) {
@@ -703,17 +703,19 @@
   }
   function qualityPanel(items) {
     const pool = new Set(items.filter(needsAudit).map(item => item.batchId));
-    const batches = scopedBatches().filter(task => (!taskState.pendingAuditOnly || pool.has(task.id) || task.id === taskState.auditTask) && (!taskState.auditPerson || task.assigneeId === taskState.auditPerson));
+    const batches = scopedBatches().filter(task => task.submittedAt && (!taskState.pendingAuditOnly || pool.has(task.id) || task.id === taskState.auditTask) && (!taskState.auditPerson || task.assigneeId === taskState.auditPerson));
     const batch = batches.find(task => task.id === taskState.auditTask);
     const option = (id, name, value) => `<option value="${esc(id)}" ${value === id ? 'selected' : ''}>${esc(name)}</option>`;
     const people = eligibleOwners(taskState.projectId).map(p => option(p.id, p.name, taskState.auditPerson)).join('');
     const tasks = batches.map(t => option(t.id, t.name, batch?.id)).join('');
     const filters = `<div class="toolbar"><div class="gt-filter-group">${taskState.pendingAuditOnly ? '<button class="button small ghost" data-task-action="audit-all">待抽查任务 · 查看全部</button>' : ''}<label>治理人员<select data-audit-person><option value="">全部人员</option>${people}</select></label><label>治理任务<select data-audit-task><option value="">选择任务</option>${tasks}</select></label></div></div>`;
     let content;
-    if (!batch) {
+    if (!batches.length) {
+      content = '<div class="empty">' + (taskState.pendingAuditOnly ? '当前范围没有待抽查的任务。' : '当前范围没有已提交的任务。') + '</div>';
+    } else if (!batch) {
       content = taskState.auditPerson || taskState.pendingAuditOnly ? table(['任务名称','项目','状态','操作'], batches.map(t => [
         esc(t.name), esc(t.projectName), esc(batchStatus(t)), `<button class="button small ghost" data-task-action="audit-scope" data-id="${esc(t.id)}">查看相机</button>`
-      ]), '该治理人员在当前项目范围内没有任务。') : '<div class="empty">选择治理人员查看其任务，或直接选择要抽查的任务。</div>';
+      ]), '该治理人员在当前项目范围内没有任务。') : '<div class="empty">选择治理人员或已提交的任务，查看相机并抽查。</div>';
     } else {
       const taskItems = items.filter(i => i.batchId === batch.id);
       const cams = new Map(taskItems.map(i => [i.cameraId, currentCameraName(i)]));
@@ -1027,6 +1029,7 @@
   function openAssignDialog(batchId) {
     const batch = scopedBatches().find(entry => entry.id === batchId);
     if (!batch || taskRoleKind() !== 'manager') return;
+    if (batch.submittedAt) { notify('已提交的任务无法更换治理人。'); return; }
     const items = scopedItems().filter(item => item.batchId === batch.id);
     const owners = [...new Set(items.map(item => item.assigneeId))];
     const candidates = eligibleOwners(batch.projectId).filter(person => owners.length !== 1 || person.id !== owners[0]);
@@ -1041,6 +1044,7 @@
   function changeTaskOwner(batchId, assigneeId) {
     const batch = scopedBatches().find(entry => entry.id === batchId), person = batch && eligibleOwners(batch.projectId).find(entry => entry.id === assigneeId);
     if (taskRoleKind() !== 'manager' || !batch || !person) throw new Error('请选择有效任务和治理人。');
+    if (batch.submittedAt) throw new Error('已提交的任务无法更换治理人。');
     const before = copy(center());
     for (const item of center().items.filter(entry => entry.batchId === batch.id)) {
       const previous = item.assignee || '待指定';

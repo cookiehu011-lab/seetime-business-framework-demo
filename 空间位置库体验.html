@@ -55,11 +55,15 @@
   dialog form { display: grid; gap: 12px; padding: 18px; }
   dialog h2 { margin: 0; font-size: 16px; }
   dialog .note { margin: 0; color: #64748b; font-size: 13px; }
-  #type-name { width: 100%; box-sizing: border-box; height: 36px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 8px; font: inherit; }
+  #type-name, #place-name { width: 100%; box-sizing: border-box; height: 36px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 8px; font: inherit; }
   #type-name:focus { outline: 2px solid #2563eb; outline-offset: 1px; }
-  #type-error { margin: 0; color: #b42318; font-size: 13px; }
+  #type-error, #place-error { margin: 0; color: #b42318; font-size: 13px; }
   dialog .choices { display: flex; flex-wrap: wrap; gap: 8px; }
   dialog .choices label { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 1px solid #e5e7eb; border-radius: 8px; }
+  dialog fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+  dialog legend { margin-bottom: 10px; }
+  .add-place { display: flex; gap: 8px; }
+  .add-place button { flex: none; }
   dialog footer { display: flex; justify-content: flex-end; gap: 8px; }
   dialog .ghost, dialog .primary { height: 36px; padding: 0 14px; border-radius: 8px; font: inherit; cursor: pointer; }
   dialog .ghost { border: 1px solid #e5e7eb; background: #fff; }
@@ -76,7 +80,7 @@
 <main>
   <div>
     <h1>个人版空间位置库</h1>
-    <p class="lead">一次只看一个大类。中类没有自己的位置时，跟着大类。要找某一个类型，直接搜索。</p>
+    <p class="lead">选择大类后，可为各中类配置候选空间位置。</p>
   </div>
   <section class="workspace">
     <nav class="groups" id="groups" aria-label="高德大类"></nav>
@@ -88,7 +92,7 @@
           <option value="major">只看大类</option>
           <option value="mid">只看中类</option>
         </select>
-        <button class="primary" id="create" type="button">新增类型</button>
+        <button class="primary" id="create" type="button">新增中类</button>
       </form>
       <div class="summary" id="summary"></div>
       <div class="rows" id="rows"></div>
@@ -97,10 +101,10 @@
 </main>
 <dialog id="new-type" aria-labelledby="type-title">
   <form novalidate>
-    <h2 id="type-title">新增类型</h2>
+    <h2 id="type-title">新增中类</h2>
     <p class="note" id="type-parent"></p>
     <label for="type-name">中类名称</label>
-    <input id="type-name" required autofocus autocomplete="off" aria-describedby="type-error">
+    <input id="type-name" maxlength="30" required autofocus autocomplete="off" aria-describedby="type-error">
     <p id="type-error" role="alert" hidden></p>
     <footer>
       <button class="ghost" type="button" id="cancel-type">取消</button>
@@ -108,15 +112,16 @@
     </footer>
   </form>
 </dialog>
-<dialog id="editor">
-  <form method="dialog">
-    <h2 id="editor-title">编辑空间位置</h2>
-    <p class="note" id="editor-note" hidden></p>
-    <div class="choices" id="choices"></div>
+<dialog id="editor" aria-labelledby="editor-title">
+  <form>
+    <h2 id="editor-title">配置候选位置</h2>
+    <fieldset><legend>勾选可用作候选的空间位置</legend><div class="choices" id="choices"></div></fieldset>
+    <label for="place-name">新增空间位置</label>
+    <div class="add-place"><input id="place-name" maxlength="30" placeholder="输入当前中类的位置名称"><button class="ghost" id="add-place" type="button">添加</button></div>
+    <p id="place-error" role="alert" hidden></p>
     <footer>
-      <button class="ghost" id="restore" type="button">改回跟着大类</button>
-      <button class="ghost" value="cancel" type="submit">取消</button>
-      <button class="primary" value="save" type="submit">保存</button>
+      <button class="ghost" id="cancel-edit" type="button">取消</button>
+      <button class="primary" type="submit">保存</button>
     </footer>
   </form>
 </dialog>
@@ -177,10 +182,12 @@ const queryInput = document.getElementById('query');
 const levelInput = document.getElementById('level');
 const editor = document.getElementById('editor');
 const choices = document.getElementById('choices');
-const restore = document.getElementById('restore');
-
-function positionsOf(group, child) {
-  return child && child.positions ? child.positions : group.positions;
+const placeName = document.getElementById('place-name');
+const placeError = document.getElementById('place-error');
+// Copy previously inherited values once so each middle category can be edited independently.
+for (const group of groups) {
+  for (const child of group.children) child.positions ??= [...(group.positions || [])];
+  delete group.positions;
 }
 function chips(list) {
   return `<span class="pos">${list.map(item => `<i>${escapeHtml(item)}</i>`).join('')}</span>`;
@@ -191,7 +198,7 @@ function rowMatches(group, child) {
   if (level === 'major' && child) return false;
   if (level === 'mid' && !child) return false;
   if (!keyword) return true;
-  const text = `${item.code}${item.name}${positionsOf(group, child).join('')}`;
+  const text = `${item.code}${item.name}${child ? child.positions.join(' ') : ''}`;
   return text.includes(keyword);
 }
 function render() {
@@ -204,15 +211,13 @@ function render() {
     const children = group.children.map((child, childIndex) => {
       if (!rowMatches(group, child)) return '';
       matches++;
-      const place = child.positions ? chips(child.positions) : '<span class="inherit">沿用大类位置</span>';
-      return `<li class="row"><div><b>${escapeHtml(child.name)}</b><span class="code">中类 · ${escapeHtml(child.code)}</span></div><div>${place}</div><button class="act" type="button" data-edit="${index}-${childIndex}">编辑</button></li>`;
+      const place = child.positions.length ? chips(child.positions) : '<span class="inherit">暂无候选位置</span>';
+      return `<li class="row"><div><b>${escapeHtml(child.name)}</b><span class="code">中类 · ${escapeHtml(child.code)}</span></div><div>${place}</div><button class="act" type="button" data-edit="${index}-${childIndex}">配置候选位置</button></li>`;
     }).join('');
     if (!parentMatches && !children) return '';
     if (parentMatches) matches++;
     const heading = `<h2 id="group-${index}">${escapeHtml(group.name)}</h2>`;
-    const parent = parentMatches
-      ? `<div class="parent row"><div>${heading}<span class="code">大类 · ${escapeHtml(group.code)}</span></div><div>${chips(group.positions)}</div><button class="act" type="button" data-edit="${index}">编辑</button></div>`
-      : `<div class="parent">${heading}</div>`;
+    const parent = `<div class="parent">${heading}<span class="code">大类 · ${escapeHtml(group.code)}</span></div>`;
     return `<section class="type-group" aria-labelledby="group-${index}">${parent}${children ? '<ul class="children">' + children + '</ul>' : ''}</section>`;
   }).join('');
   summary.hidden = !keyword;
@@ -220,20 +225,45 @@ function render() {
   rows.innerHTML = sections || '<div class="empty">没有找到这个类型。</div>';
 }
 function openEditor(groupIndex, childIndex) {
-  const group = groups[groupIndex];
-  const child = childIndex == null ? null : group.children[childIndex];
-  editing = { groupIndex, childIndex };
-  const inherited = Boolean(child && !child.positions);
-  document.getElementById('editor-title').textContent = `编辑「${child ? child.name : group.name}」的空间位置`;
-  const note = document.getElementById('editor-note');
-  note.hidden = !inherited;
-  note.textContent = inherited ? `现在跟着「${group.name}」。保存后，只这一条用新的位置。` : '';
-  const current = child ? (child.positions || group.positions) : group.positions;
-  choices.innerHTML = [...new Set([...vocabulary, ...current])].map(name => `<label><input type="checkbox" value="${escapeHtml(name)}" ${current.includes(name) ? 'checked' : ''}>${escapeHtml(name)}</label>`).join('');
-  restore.hidden = !child || !child.positions;
-  editor.returnValue = '';
+  const child = groups[groupIndex]?.children[childIndex];
+  if (!child) return;
+  editing = {child, options:new Set([...vocabulary, ...(child.customPositions || []), ...child.positions])};
+  document.getElementById('editor-title').textContent = child.name + ' · 配置候选位置';
+  choices.innerHTML = '';
+  for (const name of editing.options) addChoice(name, child.positions.includes(name));
+  placeName.value = '';
+  placeError.hidden = true;
   editor.showModal();
 }
+function addChoice(name, checked) {
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.value = name;
+  input.checked = checked;
+  label.append(input, document.createTextNode(name));
+  choices.append(label);
+}
+function addPlace() {
+  const name = placeName.value.trim();
+  if (!name || editing.options.has(name)) {
+    placeError.textContent = name ? '此位置已在选项中，可直接勾选。' : '请输入空间位置名称。';
+    placeError.hidden = false;
+    placeName.focus();
+    return false;
+  }
+  editing.options.add(name);
+  addChoice(name, true);
+  placeName.value = '';
+  placeError.hidden = true;
+  placeName.focus();
+  return true;
+}
+document.getElementById('add-place').onclick = addPlace;
+placeName.oninput = () => { placeError.hidden = true; };
+placeName.onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); addPlace(); }
+};
 groupList.addEventListener('click', event => {
   const button = event.target.closest('[data-group]');
   if (!button) return;
@@ -265,7 +295,7 @@ typeDialog.querySelector('form').addEventListener('submit', event => {
   const name = typeName.value.trim();
   if (!name || groups[selected].children.some(child => child.name === name)) {
     typeError.hidden = false;
-    typeError.textContent = name ? '当前大类中已有同名类型' : '请输入中类名称';
+    typeError.textContent = name ? '当前大类中已有同名中类' : '请输入中类名称';
     typeName.setAttribute('aria-invalid', 'true');
     typeName.focus();
     return;
@@ -273,7 +303,9 @@ typeDialog.querySelector('form').addEventListener('submit', event => {
   const used = new Set(groups.flatMap(group => group.children.map(child => child.code)));
   let number = 1;
   while (used.has('自定义' + number)) number++;
-  groups[selected].children.push({ code: '自定义' + number, name });
+  groups[selected].children.push({ code: '自定义' + number, name, positions:[] });
+  query = queryInput.value = '';
+  if (level === 'major') level = levelInput.value = 'all';
   saveGroups();
   typeDialog.close();
   render();
@@ -285,19 +317,14 @@ rows.addEventListener('click', event => {
   const [groupIndex, childIndex] = key.split('-').map(Number);
   openEditor(groupIndex, Number.isInteger(childIndex) ? childIndex : null);
 });
-restore.addEventListener('click', () => {
-  if (!editing || editing.childIndex == null) return;
-  delete groups[editing.groupIndex].children[editing.childIndex].positions;
+document.getElementById('cancel-edit').onclick = () => editor.close();
+editor.querySelector('form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!editing || (placeName.value.trim() && !addPlace())) return;
+  editing.child.positions = [...choices.querySelectorAll('input:checked')].map(input => input.value);
+  editing.child.customPositions = [...editing.options].filter(name => !vocabulary.includes(name));
   saveGroups();
-  editor.close('restore');
-  render();
-});
-editor.addEventListener('close', () => {
-  if (editor.returnValue !== 'save' || !editing) return;
-  const picked = [...choices.querySelectorAll('input:checked')].map(input => input.value);
-  if (editing.childIndex == null) groups[editing.groupIndex].positions = picked;
-  else groups[editing.groupIndex].children[editing.childIndex].positions = picked;
-  saveGroups();
+  editor.close();
   render();
 });
 render();
